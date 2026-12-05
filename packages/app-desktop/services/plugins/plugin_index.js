@@ -1,6 +1,6 @@
 (function(globalObject) {
 	// TODO: Not sure if that will work once packaged in Electron
-	const sandboxProxy = require('../../node_modules/@joplin/lib/services/plugins/sandboxProxy.js').default;
+	const sandboxProxy = require('../../vendor/lib/@joplin/lib/services/plugins/sandboxProxy.js');
 	const ipcRenderer = require('electron').ipcRenderer;
 
 	const ipcRendererSend = (message, args) => {
@@ -14,6 +14,7 @@
 
 	const urlParams = new URLSearchParams(window.location.search);
 	const pluginId = urlParams.get('pluginId');
+	const libraryData = JSON.parse(decodeURIComponent(urlParams.get('libraryData')));
 
 	let eventId_ = 1;
 	const eventHandlers_ = {};
@@ -50,13 +51,18 @@
 			const modulePath = args && args.length ? args[0] : null;
 			if (!modulePath) throw new Error('No module path specified on `require` call');
 
-			// The sqlite3 is actually part of the lib package so we need to do
-			// something convoluted to get it working.
 			if (modulePath === 'sqlite3') {
-				return require('../../node_modules/@joplin/lib/node_modules/sqlite3/sqlite3.js');
+				return require('sqlite3');
 			}
 
-			if (['fs-extra'].includes(modulePath)) return require(modulePath);
+			if (modulePath === 'fs-extra') {
+				return require('fs-extra');
+			}
+
+			// 7zip-bin is required by one of the default plugins (simple-backup)
+			if (modulePath === '7zip-bin') {
+				return { path7za: libraryData.pathTo7za };
+			}
 
 			throw new Error(`Module not found: ${modulePath}`);
 		}
@@ -107,11 +113,14 @@
 		}
 
 		if (message.pluginCallbackId) {
-			const promise = callbackPromises[message.pluginCallbackId];
+			const callbackId = message.pluginCallbackId;
+			const promise = callbackPromises[callbackId];
 			if (!promise) {
 				console.error('Got a callback without matching promise: ', message);
 				return;
 			}
+
+			delete callbackPromises[callbackId];
 
 			if (message.error) {
 				promise.reject(message.error);
@@ -124,10 +133,38 @@
 		console.warn('Unhandled plugin message:', message);
 	});
 
+	// Track whether the plugin has called joplin.plugins.register().
+	// If the plugin script throws before register() is called, the 'started'
+	// event will never fire, which blocks other plugins from working.
+	// See: https://github.com/laurent22/joplin/issues/12793
+	let registerCalled = false;
+
+	const originalTarget = target;
+	const wrappedTarget = (path, args) => {
+		if (path === 'plugins.register') {
+			registerCalled = true;
+		}
+		return originalTarget(path, args);
+	};
+
+	// Catch unhandled errors from the plugin script. If the plugin throws
+	// before calling register(), notify the host so it can unblock startup.
+	window.onerror = (message) => {
+		if (!registerCalled) {
+			console.error(`Plugin "${pluginId}" threw an error before registering:`, message);
+			ipcRendererSend('pluginMessage', {
+				target: 'mainWindow',
+				pluginId: pluginId,
+				path: '__pluginFailedToStart__',
+				args: [String(message)],
+			});
+		}
+	};
+
 	const pluginScriptPath = urlParams.get('pluginScript');
 	const script = document.createElement('script');
 	script.src = pluginScriptPath;
 	document.head.appendChild(script);
 
-	globalObject.joplin = sandboxProxy(target);
+	globalObject.joplin = sandboxProxy(wrappedTarget);
 })(window);

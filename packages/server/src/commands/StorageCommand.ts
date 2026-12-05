@@ -1,5 +1,5 @@
 import { PositionalOptions, Options } from 'yargs';
-import Logger from '@joplin/lib/Logger';
+import Logger from '@joplin/utils/Logger';
 import BaseCommand, { RunContext } from './BaseCommand';
 import parseStorageConnectionString from '../models/items/storage/parseStorageConnectionString';
 import storageConnectionCheck from '../utils/storageConnectionCheck';
@@ -14,9 +14,10 @@ enum ArgvCommand {
 
 interface Argv {
 	command: ArgvCommand;
-	connection: string;
+	connection?: string;
 	batchSize?: number;
 	maxContentSize?: number;
+	maxProcessedItems?: number;
 }
 
 export default class StorageCommand extends BaseCommand {
@@ -52,6 +53,10 @@ export default class StorageCommand extends BaseCommand {
 				type: 'number',
 				description: 'Max content size',
 			},
+			'max-processed-items': {
+				type: 'number',
+				description: 'Max number of items to process before stopping',
+			},
 			'connection': {
 				description: 'storage connection string',
 				type: 'string',
@@ -62,7 +67,7 @@ export default class StorageCommand extends BaseCommand {
 	public async run(argv: Argv, runContext: RunContext): Promise<void> {
 		const batchSize = argv.batchSize || 1000;
 
-		const commands: Record<ArgvCommand, Function> = {
+		const commands: Record<ArgvCommand, ()=> Promise<void>> = {
 			[ArgvCommand.Import]: async () => {
 				if (!argv.connection) throw new Error('--connection option is required');
 
@@ -81,15 +86,18 @@ export default class StorageCommand extends BaseCommand {
 			},
 
 			[ArgvCommand.CheckConnection]: async () => {
-				logger.info(await storageConnectionCheck(argv.connection, runContext.db, runContext.models));
+				logger.info(await storageConnectionCheck(argv.connection, runContext.db, runContext.db, runContext.models));
 			},
 
 			[ArgvCommand.DeleteDatabaseContentColumn]: async () => {
+				const maxProcessedItems = argv.maxProcessedItems;
+
 				logger.info(`Batch size: ${batchSize}`);
 
 				await runContext.models.item().deleteDatabaseContentColumn({
 					batchSize,
 					logger,
+					maxProcessedItems,
 				});
 			},
 		};

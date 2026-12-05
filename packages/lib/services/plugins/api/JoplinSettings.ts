@@ -1,6 +1,11 @@
-import eventManager from '../../../eventManager';
+/* eslint-disable multiline-comment-style */
+
+import eventManager, { EventName } from '../../../eventManager';
 import Setting, { SettingItem as InternalSettingItem, SettingSectionSource } from '../../../models/Setting';
 import Plugin from '../Plugin';
+import getPluginNamespacedSettingKey from '../utils/getPluginNamespacedSettingKey';
+import getPluginSettingKeyPrefix from '../utils/getPluginSettingKeyPrefix';
+import makeListener from '../utils/makeListener';
 import { SettingItem, SettingSection } from './types';
 
 // That's all the plugin as of 27/08/21 - any new plugin after that will not be
@@ -84,16 +89,6 @@ export default class JoplinSettings {
 		this.plugin_ = plugin;
 	}
 
-	private get keyPrefix(): string {
-		return `plugin-${this.plugin_.id}.`;
-	}
-
-	// Ensures that the plugin settings and sections are within their own namespace, to prevent them from
-	// overwriting other plugin settings or the default settings.
-	private namespacedKey(key: string): string {
-		return `${this.keyPrefix}${key}`;
-	}
-
 	/**
 	 * Registers new settings.
 	 * Note that registering a setting item is dynamic and will be gone next time Joplin starts.
@@ -112,8 +107,9 @@ export default class JoplinSettings {
 				description: (_appType: string) => setting.description,
 			};
 
+			if ('subType' in setting) internalSettingItem.subType = setting.subType;
 			if ('isEnum' in setting) internalSettingItem.isEnum = setting.isEnum;
-			if ('section' in setting) internalSettingItem.section = this.namespacedKey(setting.section);
+			if ('section' in setting) internalSettingItem.section = getPluginNamespacedSettingKey(this.plugin_.id, setting.section);
 			if ('options' in setting) internalSettingItem.options = () => setting.options;
 			if ('appTypes' in setting) internalSettingItem.appTypes = setting.appTypes;
 			if ('secure' in setting) internalSettingItem.secure = setting.secure;
@@ -123,7 +119,7 @@ export default class JoplinSettings {
 			if ('step' in setting) internalSettingItem.step = setting.step;
 			if ('storage' in setting) internalSettingItem.storage = setting.storage;
 
-			await Setting.registerSetting(this.namespacedKey(key), internalSettingItem);
+			await Setting.registerSetting(getPluginNamespacedSettingKey(this.plugin_.id, key), internalSettingItem);
 		}
 	}
 
@@ -137,7 +133,7 @@ export default class JoplinSettings {
 		this.plugin_.deprecationNotice(
 			'1.8',
 			'joplin.settings.registerSetting() is deprecated in favour of joplin.settings.registerSettings()',
-			!registerSettingAllowedPluginIds.includes(this.plugin_.id)
+			!registerSettingAllowedPluginIds.includes(this.plugin_.id),
 		);
 
 		await this.registerSettings({ [key]: settingItem });
@@ -147,31 +143,65 @@ export default class JoplinSettings {
 	 * Registers a new setting section. Like for registerSetting, it is dynamic and needs to be done every time the plugin starts.
 	 */
 	public async registerSection(name: string, section: SettingSection) {
-		return Setting.registerSection(this.namespacedKey(name), SettingSectionSource.Plugin, section);
+		return Setting.registerSection(getPluginNamespacedSettingKey(this.plugin_.id, name), SettingSectionSource.Plugin, section);
 	}
 
 	/**
-	 * Gets a setting value (only applies to setting you registered from your plugin)
+	 * Gets setting values (only applies to setting you registered from your plugin)
 	 */
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Plugin API: setting values are heterogeneous per setting; plugin authors narrow at use site
+	public async values(keys: string[] | string): Promise<Record<string, any>> {
+		if (typeof keys === 'string') keys = [keys];
+		// eslint-disable-next-line @typescript-eslint/no-explicit-any -- See above
+		const output: Record<string, any> = {};
+		for (const key of keys) {
+			output[key] = Setting.value(getPluginNamespacedSettingKey(this.plugin_.id, key));
+		}
+		return output;
+	}
+
+	/**
+	 * Gets a setting value (only applies to setting you registered from your plugin).
+	 *
+	 * Note: If you want to retrieve all your plugin settings, for example when the plugin starts,
+	 * it is recommended to use the `values()` function instead - it will be much faster than
+	 * calling `value()` multiple times.
+	 */
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Plugin API: setting values are heterogeneous per setting; plugin authors narrow at use site
 	public async value(key: string): Promise<any> {
-		return Setting.value(this.namespacedKey(key));
+		return Setting.value(getPluginNamespacedSettingKey(this.plugin_.id, key));
 	}
 
 	/**
 	 * Sets a setting value (only applies to setting you registered from your plugin)
 	 */
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Plugin API: see above
 	public async setValue(key: string, value: any) {
-		return Setting.setValue(this.namespacedKey(key), value);
+		return Setting.setValue(getPluginNamespacedSettingKey(this.plugin_.id, key), value);
 	}
 
 	/**
-	 * Gets a global setting value, including app-specific settings and those set by other plugins.
+	 * Gets global setting values, including app-specific settings and those set by other plugins.
 	 *
 	 * The list of available settings is not documented yet, but can be found by looking at the source code:
 	 *
-	 * https://github.com/laurent22/joplin/blob/dev/packages/lib/models/Setting.ts#L142
+	 * https://github.com/laurent22/joplin/blob/dev/packages/lib/models/settings/builtInMetadata.ts
 	 */
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Plugin API: setting values are heterogeneous; plugin authors narrow at use site
+	public async globalValues(keys: string[]): Promise<any[]> {
+		const output: (string|number|boolean|undefined)[] = [];
+		for (const key of keys) {
+			output.push(Setting.isSecureKey(key) ? undefined : Setting.value(key));
+		}
+		return output;
+	}
+
+	/**
+	 * @deprecated Use joplin.settings.globalValues()
+	 */
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Plugin API: setting values are heterogeneous; plugin authors narrow at use site
 	public async globalValue(key: string): Promise<any> {
+		if (Setting.isSecureKey(key)) return undefined;
 		return Setting.value(key);
 	}
 
@@ -182,12 +212,13 @@ export default class JoplinSettings {
 	 */
 	public async onChange(handler: ChangeHandler): Promise<void> {
 		// Filter out keys that are not related to this plugin
-		eventManager.on('settingsChange', (event: ChangeEvent) => {
+		const listener = (event: ChangeEvent) => {
 			const keys = event.keys
-				.filter(k => k.indexOf(this.keyPrefix) === 0)
-				.map(k => k.substr(this.keyPrefix.length));
+				.filter(k => k.indexOf(getPluginSettingKeyPrefix(this.plugin_.id)) === 0)
+				.map(k => k.substr(getPluginSettingKeyPrefix(this.plugin_.id).length));
 			if (!keys.length) return;
 			handler({ keys });
-		});
+		};
+		makeListener(this.plugin_, eventManager, EventName.SettingsChange, listener);
 	}
 }

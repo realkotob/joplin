@@ -4,20 +4,19 @@ import Note from '../../models/Note';
 import Setting from '../../models/Setting';
 import BaseItem from '../../models/BaseItem';
 import MasterKey from '../../models/MasterKey';
-import EncryptionService, { EncryptionMethod } from './EncryptionService';
+import EncryptionService, { EncryptionMethod, isValidNoteLockHeader } from './EncryptionService';
 import { setEncryptionEnabled } from '../synchronizer/syncInfoUtils';
 
 let service: EncryptionService = null;
 
-describe('services_EncryptionService', function() {
+describe('EncryptionService', () => {
 
-	beforeEach(async (done) => {
+	beforeEach(async () => {
 		await setupDatabaseAndSynchronizer(1);
 		await switchClient(1);
 		service = new EncryptionService();
 		BaseItem.encryptionService_ = service;
 		setEncryptionEnabled(true);
-		done();
 	});
 
 	it('should encode and decode header', (async () => {
@@ -26,8 +25,8 @@ describe('services_EncryptionService', function() {
 			masterKeyId: '01234568abcdefgh01234568abcdefgh',
 		};
 
-		const encodedHeader = service.encodeHeader_(header);
-		const decodedHeader = service.decodeHeaderBytes_(encodedHeader);
+		const encodedHeader = service.encodeHeader_(header, false);
+		const decodedHeader = service.decodeHeaderBytes_(encodedHeader, false);
 		delete decodedHeader.length;
 
 		expect(objectsEqual(header, decodedHeader)).toBe(true);
@@ -96,9 +95,12 @@ describe('services_EncryptionService', function() {
 		expect(!!masterKey.content).toBe(true);
 	}));
 
-	it('should not require a checksum for new master keys', (async () => {
+	it.each([
+		EncryptionMethod.SJCL4,
+		EncryptionMethod.KeyV1,
+	])('should not require a checksum for new master keys', (async (masterKeyEncryptionMethod) => {
 		const masterKey = await service.generateMasterKey('123456', {
-			encryptionMethod: EncryptionMethod.SJCL4,
+			encryptionMethod: masterKeyEncryptionMethod,
 		});
 
 		expect(!masterKey.checksum).toBe(true);
@@ -108,14 +110,27 @@ describe('services_EncryptionService', function() {
 		expect(decryptedMasterKey.length).toBe(512);
 	}));
 
-	it('should throw an error if master key decryption fails', (async () => {
+	it.each([
+		EncryptionMethod.SJCL4,
+		EncryptionMethod.KeyV1,
+	])('should throw an error if master key decryption fails', (async (masterKeyEncryptionMethod) => {
 		const masterKey = await service.generateMasterKey('123456', {
-			encryptionMethod: EncryptionMethod.SJCL4,
+			encryptionMethod: masterKeyEncryptionMethod,
 		});
 
 		const hasThrown = await checkThrowAsync(async () => await service.decryptMasterKeyContent(masterKey, 'wrong'));
 
 		expect(hasThrown).toBe(true);
+	}));
+
+	it.each([
+		[EncryptionMethod.SJCL4, 'not hexadecimal'],
+		[EncryptionMethod.SJCL4, ''],
+		[EncryptionMethod.KeyV1, ''],
+	])('should not decrypt master keys with empty or non-hexadecimal content (method %s, content %j)', (async (encryptionMethod, plainText) => {
+		const masterKey = await service.encryptMasterKeyContent(encryptionMethod, plainText, '123456');
+
+		await expect(service.decryptMasterKeyContent(masterKey, '123456')).rejects.toThrow('Invalid master key content');
 	}));
 
 	it('should return the master keys that need an upgrade', (async () => {
@@ -149,12 +164,33 @@ describe('services_EncryptionService', function() {
 		// Test that a long string, that is going to be split into multiple chunks, encrypt
 		// and decrypt properly too.
 		let veryLongSecret = '';
-		for (let i = 0; i < service.chunkSize() * 3; i++) veryLongSecret += Math.floor(Math.random() * 9);
+		for (let i = 0; i < service.chunkSize(service.defaultEncryptionMethod()) * 3; i++) veryLongSecret += Math.floor(Math.random() * 9);
 
 		const cipherText2 = await service.encryptString(veryLongSecret);
 		const plainText2 = await service.decryptString(cipherText2);
 
 		expect(plainText2 === veryLongSecret).toBe(true);
+	}));
+
+	it('should encrypt and decrypt with a supplied decrypted master key', (async () => {
+		let masterKey = await service.generateMasterKey('123456');
+		masterKey = await MasterKey.save(masterKey);
+		const decryptedMasterKey = await service.decryptMasterKeyContent(masterKey, '123456');
+		const options = {
+			masterKeyId: masterKey.id,
+			decryptedMasterKey,
+		};
+
+		expect(service.loadedMasterKeysCount()).toBe(0);
+
+		const cipherText = await service.encryptString('some secret', options);
+		expect(await service.decryptString(cipherText, options)).toBe('some secret');
+		expect(service.loadedMasterKeysCount()).toBe(0);
+
+		await expect(service.decryptString(cipherText, {
+			...options,
+			masterKeyId: '01234568abcdefgh01234568abcdefgh',
+		})).rejects.toThrow('Supplied master key ID does not match encrypted content');
 	}));
 
 	it('should decrypt various encryption methods', (async () => {
@@ -213,6 +249,56 @@ describe('services_EncryptionService', function() {
 		expect(hasThrown).toBe(true);
 	}));
 
+	it.each([
+		EncryptionMethod.SJCL1a,
+		EncryptionMethod.SJCL1b,
+		EncryptionMethod.SJCL4,
+		EncryptionMethod.KeyV1,
+		EncryptionMethod.FileV1,
+		EncryptionMethod.StringV1,
+	])('should fail to decrypt if ciphertext is not a valid JSON string', (async (jsonCipherTextMethod) => {
+		const masterKey = await service.generateMasterKey('123456');
+		const masterKeyContent = await service.decryptMasterKeyContent(masterKey, '123456');
+
+		const cipherTextString = await service.encrypt(jsonCipherTextMethod, masterKeyContent, 'e21de21d'); // 'e21de21d' is a valid base64/hex string
+
+		// Check if decryption is working
+		const plainText = await service.decrypt(jsonCipherTextMethod, masterKeyContent, cipherTextString);
+		expect(plainText).toBe('e21de21d');
+
+		// Make invalid JSON
+		const invalidCipherText = cipherTextString.replace('{', '{,');
+		const hasThrown = await checkThrowAsync(async () => await service.decrypt(jsonCipherTextMethod, masterKeyContent, invalidCipherText));
+		expect(hasThrown).toBe(true);
+	}));
+
+	it.each([
+		EncryptionMethod.SJCL1a,
+		EncryptionMethod.SJCL1b,
+		EncryptionMethod.SJCL4,
+		EncryptionMethod.KeyV1,
+		EncryptionMethod.FileV1,
+		EncryptionMethod.StringV1,
+	])('should fail to decrypt if ciphertext authentication failed', (async (authenticatedEncryptionMethod) => {
+		const masterKey = await service.generateMasterKey('123456');
+		const masterKeyContent = await service.decryptMasterKeyContent(masterKey, '123456');
+
+		const cipherTextObject = JSON.parse(await service.encrypt(authenticatedEncryptionMethod, masterKeyContent, 'e21de21d')); // 'e21de21d' is a valid base64/hex string
+		expect(cipherTextObject).toHaveProperty('ct');
+		const ct = Buffer.from(cipherTextObject['ct'], 'base64');
+
+		// Should not fail if the binary data of ct is not modified
+		const oldCipherTextObject = { ...cipherTextObject, ct: ct.toString('base64') };
+		const plainText = await service.decrypt(authenticatedEncryptionMethod, masterKeyContent, JSON.stringify(oldCipherTextObject));
+		expect(plainText).toBe('e21de21d');
+
+		// The encrypted data part is changed so it doesn't match the authentication tag. Decryption should fail.
+		ct[0] ^= 0x55;
+		const newCipherTextObject = { ...cipherTextObject, ct: ct.toString('base64') };
+		const hasThrown = await checkThrowAsync(async () => service.decrypt(authenticatedEncryptionMethod, masterKeyContent, JSON.stringify(newCipherTextObject)));
+		expect(hasThrown).toBe(true);
+	}));
+
 	it('should encrypt and decrypt notes and folders', (async () => {
 		let masterKey = await service.generateMasterKey('123456');
 		masterKey = await MasterKey.save(masterKey);
@@ -244,7 +330,12 @@ describe('services_EncryptionService', function() {
 		expect(decryptedNote.parent_id).toBe(note.parent_id);
 	}));
 
-	it('should encrypt and decrypt files', (async () => {
+	it.each([
+		EncryptionMethod.SJCL1a,
+		EncryptionMethod.SJCL1b,
+		EncryptionMethod.FileV1,
+		EncryptionMethod.StringV1,
+	])('should encrypt and decrypt files', (async (fileEncryptionMethod) => {
 		let masterKey = await service.generateMasterKey('123456');
 		masterKey = await MasterKey.save(masterKey);
 		await service.loadMasterKey(masterKey, '123456', true);
@@ -253,6 +344,7 @@ describe('services_EncryptionService', function() {
 		const encryptedPath = `${Setting.value('tempDir')}/photo.crypted`;
 		const decryptedPath = `${Setting.value('tempDir')}/photo.jpg`;
 
+		service.defaultFileEncryptionMethod_ = fileEncryptionMethod;
 		await service.encryptFile(sourcePath, encryptedPath);
 		await service.decryptFile(encryptedPath, decryptedPath);
 
@@ -260,7 +352,58 @@ describe('services_EncryptionService', function() {
 		expect(fileContentEqual(sourcePath, decryptedPath)).toBe(true);
 	}));
 
-	it('should encrypt invalid UTF-8 data', (async () => {
+	it('should buffer encrypted file writes', async () => {
+		let masterKey = await service.generateMasterKey('123456');
+		masterKey = await MasterKey.save(masterKey);
+		await service.loadMasterKey(masterKey, '123456', true);
+
+		const sourcePath = `${Setting.value('tempDir')}/batched-file-source.bin`;
+		const encryptedPath = `${Setting.value('tempDir')}/batched-file-encrypted`;
+		const decryptedPath = `${Setting.value('tempDir')}/batched-file-decrypted.bin`;
+		await service.fsDriver().writeFile(sourcePath, Buffer.alloc(1024 * 1024 + 128 * 1024, 0x41).toString('base64'), 'base64');
+
+		const fsDriver = service.fsDriver();
+		const appendSpy = jest.spyOn(fsDriver, 'appendFile');
+		try {
+			await service.encryptFile(sourcePath, encryptedPath);
+			expect(appendSpy).toHaveBeenCalledTimes(2);
+			for (const call of appendSpy.mock.calls) expect(call[2]).toBe('utf8');
+		} finally {
+			appendSpy.mockRestore();
+		}
+		await service.decryptFile(encryptedPath, decryptedPath);
+		expect(fileContentEqual(sourcePath, decryptedPath)).toBe(true);
+	});
+
+	it('should remove encrypted files if the buffered write fails on close', async () => {
+		let masterKey = await service.generateMasterKey('123456');
+		masterKey = await MasterKey.save(masterKey);
+		await service.loadMasterKey(masterKey, '123456', true);
+
+		const fsDriver = service.fsDriver();
+		const sourcePath = `${Setting.value('tempDir')}/buffered-source.bin`;
+		const encryptedPath = `${Setting.value('tempDir')}/buffered-encrypted`;
+		await fsDriver.writeFile(sourcePath, Buffer.from('test').toString('base64'), 'base64');
+
+		const originalAppend = fsDriver.appendFile.bind(fsDriver);
+		const appendSpy = jest.spyOn(fsDriver, 'appendFile').mockImplementation(async (path, content, encoding) => {
+			await originalAppend(path, content, encoding);
+			throw new Error('Simulated write failure');
+		});
+		try {
+			await expect(service.encryptFile(sourcePath, encryptedPath)).rejects.toThrow('Simulated write failure');
+			expect(appendSpy).toHaveBeenCalledTimes(1);
+			expect(await fsDriver.exists(encryptedPath)).toBe(false);
+		} finally {
+			appendSpy.mockRestore();
+		}
+	});
+
+	it.each([
+		EncryptionMethod.SJCL1a,
+		EncryptionMethod.SJCL1b,
+		EncryptionMethod.StringV1,
+	])('should encrypt invalid UTF-8 data', (async (stringEncryptionMethod) => {
 		let masterKey = await service.generateMasterKey('123456');
 		masterKey = await MasterKey.save(masterKey);
 
@@ -268,15 +411,30 @@ describe('services_EncryptionService', function() {
 
 		// First check that we can replicate the error with the old encryption method
 		service.defaultEncryptionMethod_ = EncryptionMethod.SJCL;
-		const hasThrown = await checkThrowAsync(async () => await service.encryptString('🐶🐶🐶'.substr(0,5)));
+		const hasThrown = await checkThrowAsync(async () => await service.encryptString('🐶🐶🐶'.substr(0, 5)));
 		expect(hasThrown).toBe(true);
 
 		// Now check that the new one fixes the problem
-		service.defaultEncryptionMethod_ = EncryptionMethod.SJCL1a;
-		const cipherText = await service.encryptString('🐶🐶🐶'.substr(0,5));
+		service.defaultEncryptionMethod_ = stringEncryptionMethod;
+		const cipherText = await service.encryptString('🐶🐶🐶'.substr(0, 5));
 		const plainText = await service.decryptString(cipherText);
-		expect(plainText).toBe('🐶🐶🐶'.substr(0,5));
+		expect(plainText).toBe('🐶🐶🐶'.substr(0, 5));
 	}));
+
+	it('should only treat a complete note lock header as ciphertext', async () => {
+		let masterKey = await service.generateMasterKey('123456');
+		masterKey = await MasterKey.save(masterKey);
+		await service.loadMasterKey(masterKey, '123456', true);
+		expect(isValidNoteLockHeader(await service.encryptString('some text', { masterKeyId: masterKey.id, isNoteLock: true }))).toBe(true);
+
+		const header = service.encodeHeader_({ encryptionMethod: EncryptionMethod.StringV1, masterKeyId: '0123456789abcdef0123456789abcdef' }, true);
+		expect(isValidNoteLockHeader(`${header}{"payload":1}`)).toBe(true);
+		// A later header version may use a larger metadata size
+		expect(isValidNoteLockHeader(`JLD02000028${'a'.repeat(40)}{"payload":1}`)).toBe(true);
+		for (const text of ['JLD01 my shopping list', 'JLD99abc', header.replace('JLD', 'JED'), header.slice(0, -1), 'JLD01000001a - [ ] plain text', 'JLD02000004abcd{"payload":1}', 'JLD02000004abc', 'JLD01000000', null, '']) {
+			expect(isValidNoteLockHeader(text)).toBe(false);
+		}
+	});
 
 	it('should check if a master key is loaded', (async () => {
 		let masterKey = await service.generateMasterKey('123456');

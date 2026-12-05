@@ -8,9 +8,9 @@ import markdownUtils from '../markdownUtils';
 import shim from '../shim';
 import * as fs from 'fs-extra';
 import { setEncryptionEnabled } from '../services/synchronizer/syncInfoUtils';
-const { shimInit } = require('../shim-init-node');
+import { shimInit } from '../shim-init-node';
 const sharp = require('sharp');
-const nodeSqlite = require('sqlite3');
+import * as nodeSqlite from 'sqlite3';
 
 const snapshotBaseDir = `${supportDir}/syncTargetSnapshots`;
 
@@ -40,20 +40,28 @@ export const testData = {
 	},
 };
 
-export async function createTestData(data: any) {
-	async function recurseStruct(s: any, parentId = '') {
+interface TestDataNode {
+	resource?: boolean;
+	tags?: string[];
+	[childName: string]: TestDataNode | boolean | string[] | undefined;
+}
+type TestData = Record<string, TestDataNode>;
+
+export async function createTestData(data: TestData) {
+	async function recurseStruct(s: TestData | TestDataNode, parentId = '') {
 		for (const n in s) {
+			const child = s[n] as TestDataNode;
 			if (n.toLowerCase().includes('folder')) {
 				const folder = await Folder.save({ title: n, parent_id: parentId });
-				await recurseStruct(s[n], folder.id);
+				await recurseStruct(child, folder.id);
 			} else {
 				const note = await Note.save({ title: n, parent_id: parentId });
-				if (s[n].resource) {
+				if (child.resource) {
 					await shim.attachFileToNote(note, `${supportDir}/photo.jpg`);
 				}
 
-				if (s[n].tags) {
-					for (const tagTitle of s[n].tags) {
+				if (child.tags) {
+					for (const tagTitle of child.tags) {
 						await Tag.addNoteTagByTitle(note.id, tagTitle);
 					}
 				}
@@ -64,10 +72,10 @@ export async function createTestData(data: any) {
 	await recurseStruct(data);
 }
 
-export async function checkTestData(data: any) {
-	async function recurseCheck(s: any) {
+export async function checkTestData(data: TestData) {
+	async function recurseCheck(s: TestData | TestDataNode) {
 		for (const n in s) {
-			const obj = s[n];
+			const obj = s[n] as TestDataNode;
 
 			if (n.toLowerCase().includes('folder')) {
 				const folder = await Folder.loadByTitle(n);
@@ -134,5 +142,6 @@ export async function main(syncTargetType: string) {
 	await fs.mkdirp(destDir);
 	await fs.copy(syncDir, destDir);
 
+	// eslint-disable-next-line no-console
 	console.info(`Sync target snapshot created in: ${destDir}`);
 }

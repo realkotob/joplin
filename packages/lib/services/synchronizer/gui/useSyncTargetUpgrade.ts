@@ -2,11 +2,12 @@ import shim from '../../../shim';
 import MigrationHandler from '../MigrationHandler';
 import Setting from '../../../models/Setting';
 import { reg } from '../../../registry';
+import { appTypeToLockType } from '../LockHandler';
 const { useEffect, useState } = shim.react();
 
 export interface SyncTargetUpgradeResult {
 	done: boolean;
-	error: any;
+	error: Error | null;
 }
 
 export default function useSyncTargetUpgrade(): SyncTargetUpgradeResult {
@@ -28,8 +29,8 @@ export default function useSyncTargetUpgrade(): SyncTargetUpgradeResult {
 				synchronizer.api(),
 				reg.db(),
 				synchronizer.lockHandler(),
-				Setting.value('appType'),
-				Setting.value('clientId')
+				appTypeToLockType(Setting.value('appType')),
+				Setting.value('clientId'),
 			);
 
 			reg.logger().info('useSyncTargetUpgrade: Start upgrade...');
@@ -51,7 +52,7 @@ export default function useSyncTargetUpgrade(): SyncTargetUpgradeResult {
 		});
 	}
 
-	useEffect(function() {
+	useEffect(() => {
 		void upgradeSyncTarget();
 	}, []);
 

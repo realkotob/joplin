@@ -1,4 +1,5 @@
-import eventManager from '../eventManager';
+import eventManager, { EventName } from '../eventManager';
+import AlarmService from './AlarmService';
 import { Notification } from '../models/Alarm';
 import shim from '../shim';
 import Setting from '../models/Setting';
@@ -8,42 +9,50 @@ interface Options {
 	appName: string;
 }
 
+interface StoredNotification extends Notification {
+	timeoutId?: ReturnType<typeof shim.setTimeout>;
+}
+
+const shouldUseElectronNotifications = () => {
+	return shim.isElectron();
+};
+
 export default class AlarmServiceDriverNode {
 
 	private appName_: string;
-	private notifications_: any = {};
-	private service_: any = null;
+	private notifications_: Record<number, StoredNotification> = {};
+	private service_: typeof AlarmService = null;
 
-	constructor(options: Options) {
+	public constructor(options: Options) {
 		// Note: appName is required to get the notification to work. It must be the same as the appId defined in package.json
 		// https://github.com/mikaelbr/node-notifier/issues/144#issuecomment-319324058
 		this.appName_ = options.appName;
 	}
 
-	setService(s: any) {
+	public setService(s: typeof AlarmService) {
 		this.service_ = s;
 	}
 
-	logger() {
+	public logger() {
 		return this.service_.logger();
 	}
 
-	hasPersistentNotifications() {
+	public hasPersistentNotifications() {
 		return false;
 	}
 
-	notificationIsSet(id: number) {
+	public notificationIsSet(id: number) {
 		return id in this.notifications_;
 	}
 
-	clearNotification(id: number) {
+	public clearNotification(id: number) {
 		if (!this.notificationIsSet(id)) return;
 		shim.clearTimeout(this.notifications_[id].timeoutId);
 		delete this.notifications_[id];
 	}
 
 	private displayDefaultNotification(notification: Notification) {
-		const o: any = {
+		const o: { appID: string; title: string; icon: string; message?: string } = {
 			appID: this.appName_,
 			title: notification.title,
 			icon: `${shim.electronBridge().electronApp().buildDir()}/icons/512x512.png`,
@@ -57,13 +66,13 @@ export default class AlarmServiceDriverNode {
 
 		this.logger().info('AlarmServiceDriverNode::scheduleNotification: Triggering notification (default):', o);
 
-		notifier.notify(o, (error: any, response: any) => {
+		notifier.notify(o, (error: Error | null, response: unknown) => {
 			this.logger().info('AlarmServiceDriverNode::scheduleNotification: node-notifier response:', error, response);
 		});
 	}
 
-	private displayMacNotification(notification: Notification) {
-		// On macOS, node-notifier is broken:
+	private displayElectronNotification(notification: Notification) {
+		// On Electron, node-notifier is broken:
 		//
 		// https://github.com/mikaelbr/node-notifier/issues/352
 		//
@@ -72,16 +81,15 @@ export default class AlarmServiceDriverNode {
 		//
 		// https://www.electronjs.org/docs/tutorial/notifications
 		//
-		// In fact it's likely that we could use this on other platforms too
 		try {
-			const options: any = {
+			const options = {
 				body: notification.body ? notification.body : '-',
-				onerror: (error: any) => {
+				onerror: (error: Error) => {
 					this.logger().error('AlarmServiceDriverNode::displayMacNotification', error);
 				},
 			};
 
-			this.logger().info('AlarmServiceDriverNode::displayMacNotification: Triggering notification (macOS):', notification.title, options);
+			this.logger().info('AlarmServiceDriverNode::displayMacNotification: Triggering notification (electron):', notification.title, options);
 
 			new Notification(notification.title, options);
 		} catch (error) {
@@ -90,7 +98,7 @@ export default class AlarmServiceDriverNode {
 	}
 
 	private async checkPermission() {
-		if (shim.isMac() && shim.isElectron()) {
+		if (shouldUseElectronNotifications()) {
 			this.logger().info(`AlarmServiceDriverNode::checkPermission: Permission in settings is "${Setting.value('notificationPermission')}"`);
 
 			if (Setting.value('notificationPermission') !== '') return Setting.value('notificationPermission');
@@ -116,9 +124,12 @@ export default class AlarmServiceDriverNode {
 			// if a user doesn't want notifications, they can simply not set
 			// alarms.
 
-			new Notification('Checking permissions...', {
-				body: 'Permission has been granted',
-			});
+			// Notification permissions are only needed on MacOS:
+			if (shim.isMac()) {
+				new Notification('Checking permissions...', {
+					body: 'Permission has been granted',
+				});
+			}
 
 			Setting.setValue('notificationPermission', 'granted');
 		}
@@ -126,7 +137,7 @@ export default class AlarmServiceDriverNode {
 		return 'granted';
 	}
 
-	async scheduleNotification(notification: Notification) {
+	public async scheduleNotification(notification: Notification) {
 		const now = Date.now();
 		const interval = notification.date.getTime() - now;
 		if (interval < 0) return;
@@ -165,19 +176,19 @@ export default class AlarmServiceDriverNode {
 			}, maxInterval);
 		} else {
 			timeoutId = shim.setTimeout(() => {
-				if (shim.isMac() && shim.isElectron()) {
-					this.displayMacNotification(notification);
+				if (shouldUseElectronNotifications()) {
+					this.displayElectronNotification(notification);
 				} else {
 					this.displayDefaultNotification(notification);
 				}
 
 				this.clearNotification(notification.id);
 
-				eventManager.emit('noteAlarmTrigger', { noteId: notification.noteId });
+				eventManager.emit(EventName.NoteAlarmTrigger, { noteId: notification.noteId });
 			}, interval);
 		}
 
-		this.notifications_[notification.id] = Object.assign({}, notification);
+		this.notifications_[notification.id] = { ...notification };
 		this.notifications_[notification.id].timeoutId = timeoutId;
 	}
 }

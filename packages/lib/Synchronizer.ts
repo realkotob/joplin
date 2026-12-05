@@ -1,37 +1,78 @@
-import Logger from './Logger';
-import LockHandler, { hasActiveLock, LockClientType, LockType } from './services/synchronizer/LockHandler';
+import Logger from '@joplin/utils/Logger';
+import LockHandler, { appTypeToLockType, hasActiveLock, LockClientType, LockType } from './services/synchronizer/LockHandler';
 import Setting, { AppType } from './models/Setting';
 import shim from './shim';
 import MigrationHandler from './services/synchronizer/MigrationHandler';
-import eventManager from './eventManager';
+import eventManager, { EventName } from './eventManager';
 import { _ } from './locale';
-import BaseItem from './models/BaseItem';
+import BaseItem, { RemoteItemMetadata } from './models/BaseItem';
 import Folder from './models/Folder';
 import Note from './models/Note';
 import Resource from './models/Resource';
+import NoteResource from './models/NoteResource';
 import ItemChange from './models/ItemChange';
 import ResourceLocalState from './models/ResourceLocalState';
 import MasterKey from './models/MasterKey';
-import BaseModel, { ModelType } from './BaseModel';
+import BaseModel, { DeleteOptions, ModelType } from './BaseModel';
 import time from './time';
 import ResourceService from './services/ResourceService';
+import RevisionService from './services/RevisionService';
+import isNoteLockEnabled from './services/noteLock/isNoteLockEnabled';
+import NoteLockNote from './services/noteLock/NoteLockNote';
 import EncryptionService from './services/e2ee/EncryptionService';
 import JoplinError from './JoplinError';
 import ShareService from './services/share/ShareService';
 import TaskQueue from './TaskQueue';
 import ItemUploader from './services/synchronizer/ItemUploader';
-import { FileApi, RemoteItem } from './file-api';
+import { FileApi, isLocalServer, PaginatedList, RemoteItem, enableEnhancedBasicDeltaAlgorithm } from './file-api';
 import JoplinDatabase from './JoplinDatabase';
-import { fetchSyncInfo, getActiveMasterKey, localSyncInfo, mergeSyncInfos, saveLocalSyncInfo, SyncInfo, syncInfoEquals, uploadSyncInfo } from './services/synchronizer/syncInfoUtils';
+import { parkedNoteLockKeyInUse } from './services/noteLock/NoteLockKeyMigration';
+import NoteLockSession from './services/noteLock/NoteLockSession';
+import { checkIfCanSync, fetchSyncInfo, checkSyncTargetIsValid, getActiveMasterKey, localSyncInfo, mergeSyncInfos, saveLocalSyncInfo, setMasterKeyHasBeenUsed, SyncInfo, syncInfoEquals, uploadSyncInfo, checkNoteLockKeyConflict, checkNoteLockKeyMigrationId, checkNoteLockKeyUnchanged, checkRemoteNoteLockKeyUnchanged, noteLockKeyConflict } from './services/synchronizer/syncInfoUtils';
 import { getMasterPassword, setupAndDisableEncryption, setupAndEnableEncryption } from './services/e2ee/utils';
-import { generateKeyPair } from './services/e2ee/ppk';
+import { generateKeyPair, ppkPasswordIsValid, isPublicPrivateKeyPairValid } from './services/e2ee/ppk/ppk';
 import syncDebugLog from './services/synchronizer/syncDebugLog';
+import handleConflictAction from './services/synchronizer/utils/handleConflictAction';
+import resourceRemotePath from './services/synchronizer/utils/resourceRemotePath';
+import syncDeleteStep from './services/synchronizer/utils/syncDeleteStep';
+import { ErrorCode } from './errors';
+import { conflictActions, SyncAction } from './services/synchronizer/utils/types';
+import checkDisabledSyncItemsNotification from './services/synchronizer/utils/checkDisabledSyncItemsNotification';
+import { BaseItemEntity, NoteEntity } from './services/database/types';
+import { getPlaintextUploadReason, loadPlaintextUploadHeldBackItems, PlaintextUploadReason } from './services/synchronizer/utils/plaintextUploadHeldBackItems';
+import mustConfirmPlaintextUploads from './services/synchronizer/utils/mustConfirmPlaintextUploads';
+import { PlaintextUploadConfirmation, PlaintextUploadConfirmations } from './models/utils/checkPlaintextUploadConfirmed';
+import { reg } from './registry';
+import SyncTargetRegistry from './SyncTargetRegistry';
+import { Day } from '@joplin/utils/time';
 const { sprintf } = require('sprintf-js');
 const { Dirnames } = require('./services/synchronizer/utils/types');
 
 const logger = Logger.create('Synchronizer');
 
-function isCannotSyncError(error: any): boolean {
+export interface ProgressReport {
+	errors: (Error | string)[];
+	state?: string;
+	startTime?: number;
+	completedTime?: number;
+	[counterKey: string]: unknown;
+}
+
+// The delta-sync cursor. Its shape is sync-target-specific, so it is treated
+// opaquely here and round-tripped through JSON by callers.
+export interface SyncContext {
+	delta?: unknown;
+}
+
+export interface SyncStartOptions {
+	onProgress?: (report: ProgressReport)=> void;
+	context?: SyncContext;
+	syncSteps?: string[];
+	throwOnError?: boolean;
+	saveContextHandler?: (newContext: SyncContext)=> void;
+}
+
+function isCannotSyncError(error: { code?: string; type?: string; message?: string } | null): boolean {
 	if (!error) return false;
 	if (['rejectedByTarget', 'fileNotFound'].indexOf(error.code) >= 0) return true;
 
@@ -42,80 +83,85 @@ function isCannotSyncError(error: any): boolean {
 	// message: "network timeout at: .....
 	// name: "FetchError"
 	// type: "request-timeout"
-	if (error.type === 'request-timeout' || error.message.includes('network timeout')) return true;
+	if (error.type === 'request-timeout' || error.message?.includes('network timeout')) return true;
 
 	return false;
 }
 
 export default class Synchronizer {
 
-	public static verboseMode: boolean = true;
+	public static verboseMode = true;
+	public static partialSyncSteps = ['update_remote', 'delete_remote'];
 
 	private db_: JoplinDatabase;
 	private api_: FileApi;
-	private appType_: string;
+	private appType_: AppType;
 	private logger_: Logger = new Logger();
-	private state_: string = 'idle';
-	private cancelling_: boolean = false;
+	private state_ = 'idle';
+	private cancelling_ = false;
 	public maxResourceSize_: number = null;
-	private downloadQueue_: any = null;
+	private downloadQueue_: TaskQueue = null;
 	private clientId_: string;
 	private lockHandler_: LockHandler;
 	private migrationHandler_: MigrationHandler;
 	private encryptionService_: EncryptionService = null;
 	private resourceService_: ResourceService = null;
-	private syncTargetIsLocked_: boolean = false;
+	private syncTargetIsLocked_ = false;
 	private shareService_: ShareService = null;
 	private lockClientType_: LockClientType = null;
+	private pendingPlaintextUploadConfirmations_ = new Map<string, number|null>();
 
 	// Debug flags are used to test certain hard-to-test conditions
 	// such as cancelling in the middle of a loop.
 	public testingHooks_: string[] = [];
 
-	private onProgress_: Function;
-	private progressReport_: any = {};
+	private onProgress_: (report: ProgressReport)=> void;
+	private progressReport_: ProgressReport = { errors: [] };
 
+	// eslint-disable-next-line @typescript-eslint/no-unsafe-function-type -- Lib boundary uses Function for compatibility with redux Dispatch<AnyAction> consumed by callers
 	public dispatch: Function;
 
-	public constructor(db: JoplinDatabase, api: FileApi, appType: string) {
+	public constructor(db: JoplinDatabase, api: FileApi, appType: AppType) {
 		this.db_ = db;
 		this.api_ = api;
 		this.appType_ = appType;
 		this.clientId_ = Setting.value('clientId');
 
 		this.onProgress_ = function() {};
-		this.progressReport_ = {};
+		this.progressReport_ = { errors: [] };
 
 		this.dispatch = function() {};
 
 		this.apiCall = this.apiCall.bind(this);
 	}
 
-	state() {
+	public state() {
 		return this.state_;
 	}
 
-	db() {
+	public db() {
 		return this.db_;
 	}
 
-	api() {
+	public api() {
 		return this.api_;
 	}
 
-	clientId() {
+	public clientId() {
 		return this.clientId_;
 	}
 
-	setLogger(l: Logger) {
+	public setLogger(l: Logger) {
+		const previous = this.logger_;
 		this.logger_ = l;
+		return previous;
 	}
 
-	logger() {
+	public logger() {
 		return this.logger_;
 	}
 
-	lockHandler() {
+	public lockHandler() {
 		if (this.lockHandler_) return this.lockHandler_;
 		this.lockHandler_ = new LockHandler(this.api());
 		return this.lockHandler_;
@@ -123,36 +169,41 @@ export default class Synchronizer {
 
 	private lockClientType(): LockClientType {
 		if (this.lockClientType_) return this.lockClientType_;
-
-		if (this.appType_ === AppType.Desktop) this.lockClientType_ = LockClientType.Desktop;
-		if (this.appType_ === AppType.Mobile) this.lockClientType_ = LockClientType.Mobile;
-		if (this.appType_ === AppType.Cli) this.lockClientType_ = LockClientType.Cli;
-
-		if (!this.lockClientType_) throw new Error(`Invalid client type: ${this.appType_}`);
-
+		this.lockClientType_ = appTypeToLockType(this.appType_);
 		return this.lockClientType_;
 	}
 
-	migrationHandler() {
+	public migrationHandler() {
 		if (this.migrationHandler_) return this.migrationHandler_;
 		this.migrationHandler_ = new MigrationHandler(this.api(), this.db(), this.lockHandler(), this.lockClientType(), this.clientId_);
 		return this.migrationHandler_;
 	}
 
-	maxResourceSize() {
+	public maxResourceSize() {
 		if (this.maxResourceSize_ !== null) return this.maxResourceSize_;
-		return this.appType_ === 'mobile' ? 100 * 1000 * 1000 : Infinity;
+		return this.appType_ === AppType.Mobile ? 100 * 1000 * 1000 : Infinity;
 	}
 
 	public setShareService(v: ShareService) {
 		this.shareService_ = v;
 	}
 
-	public setEncryptionService(v: any) {
+	// Held-back items that the user confirmed for upload without encryption. Taken by the next upload step, whichever
+	// sync runs it.
+	public confirmPlaintextUploads(confirmations: PlaintextUploadConfirmation[]) {
+		for (const { id, updatedTime } of confirmations) this.pendingPlaintextUploadConfirmations_.set(id, updatedTime);
+	}
+
+	// Public for testing
+	public get pendingPlaintextUploadConfirmations(): ReadonlySet<string> {
+		return new Set(this.pendingPlaintextUploadConfirmations_.keys());
+	}
+
+	public setEncryptionService(v: EncryptionService) {
 		this.encryptionService_ = v;
 	}
 
-	encryptionService() {
+	public encryptionService() {
 		return this.encryptionService_;
 	}
 
@@ -164,7 +215,7 @@ export default class Synchronizer {
 		return this.resourceService_;
 	}
 
-	async waitForSyncToFinish() {
+	public async waitForSyncToFinish() {
 		if (this.state() === 'idle') return;
 
 		while (true) {
@@ -173,17 +224,17 @@ export default class Synchronizer {
 		}
 	}
 
-	private static reportHasErrors(report: any): boolean {
+	private static reportHasErrors(report: ProgressReport): boolean {
 		return !!report && !!report.errors && !!report.errors.length;
 	}
 
-	private static completionTime(report: any): string {
+	private static completionTime(report: ProgressReport): string {
 		const duration = report.completedTime - report.startTime;
 		if (duration > 1000) return `${Math.round(duration / 1000)}s`;
 		return `${duration}ms`;
 	}
 
-	static reportToLines(report: any) {
+	public static reportToLines(report: ProgressReport) {
 		const lines = [];
 		if (report.createLocal) lines.push(_('Created local items: %d.', report.createLocal));
 		if (report.updateLocal) lines.push(_('Updated local items: %d.', report.updateLocal));
@@ -199,7 +250,7 @@ export default class Synchronizer {
 		return lines;
 	}
 
-	logSyncOperation(action: string, local: any = null, remote: RemoteItem = null, message: string = null, actionCount: number = 1) {
+	public logSyncOperation(action: SyncAction | 'cancelling' | 'starting' | 'fetchingTotal' | 'fetchingProcessed' | 'finished', local: { id?: string; path?: string; type_?: number } = null, remote: RemoteItem = null, message: string = null, actionCount = 1) {
 		const line = ['Sync'];
 		line.push(action);
 		if (message) line.push(message);
@@ -230,29 +281,29 @@ export default class Synchronizer {
 		if (!['fetchingProcessed', 'fetchingTotal'].includes(action)) syncDebugLog.info(line.join(': '));
 
 		if (!this.progressReport_[action]) this.progressReport_[action] = 0;
-		this.progressReport_[action] += actionCount;
+		this.progressReport_[action] = (this.progressReport_[action] as number) + actionCount;
 		this.progressReport_.state = this.state();
 		this.onProgress_(this.progressReport_);
 
 		// Make sure we only send a **copy** of the report since it
 		// is mutated within this class. Should probably use a lib
 		// for this but for now this simple fix will do.
-		const reportCopy: any = {};
+		const reportCopy: Record<string, unknown> = {};
 		for (const n in this.progressReport_) reportCopy[n] = this.progressReport_[n];
 		if (reportCopy.errors) reportCopy.errors = this.progressReport_.errors.slice();
 		this.dispatch({ type: 'SYNC_REPORT_UPDATE', report: reportCopy });
 	}
 
-	async logSyncSummary(report: any) {
+	public async logSyncSummary(report: ProgressReport) {
 		logger.info('Operations completed: ');
 		for (const n in report) {
 			if (!report.hasOwnProperty(n)) continue;
-			if (n == 'errors') continue;
-			if (n == 'starting') continue;
-			if (n == 'finished') continue;
-			if (n == 'state') continue;
-			if (n == 'startTime') continue;
-			if (n == 'completedTime') continue;
+			if (n === 'errors') continue;
+			if (n === 'starting') continue;
+			if (n === 'finished') continue;
+			if (n === 'state') continue;
+			if (n === 'startTime') continue;
+			if (n === 'completedTime') continue;
 			logger.info(`${n}: ${report[n] ? report[n] : '-'}`);
 		}
 		const folderCount = await Folder.count();
@@ -271,19 +322,19 @@ export default class Synchronizer {
 		}
 	}
 
-	async cancel() {
-		if (this.cancelling_ || this.state() == 'idle') return;
+	public async cancel() {
+		if (this.cancelling_ || this.state() === 'idle') return null;
 
 		// Stop queue but don't set it to null as it may be used to
 		// retrieve the last few downloads.
-		if (this.downloadQueue_) this.downloadQueue_.stop();
+		if (this.downloadQueue_) void this.downloadQueue_.stop();
 
 		this.logSyncOperation('cancelling', null, null, '');
 		this.cancelling_ = true;
 
 		return new Promise((resolve) => {
 			const iid = shim.setInterval(() => {
-				if (this.state() == 'idle') {
+				if (this.state() === 'idle') {
 					shim.clearInterval(iid);
 					resolve(null);
 				}
@@ -291,11 +342,11 @@ export default class Synchronizer {
 		});
 	}
 
-	cancelling() {
+	public cancelling() {
 		return this.cancelling_;
 	}
 
-	logLastRequests() {
+	public logLastRequests() {
 		const lastRequests = this.api().lastRequests();
 		if (!lastRequests || !lastRequests.length) return;
 
@@ -306,25 +357,27 @@ export default class Synchronizer {
 		}
 	}
 
-	static stateToLabel(state: string) {
+	public static stateToLabel(state: string) {
 		if (state === 'idle') return _('Idle');
 		if (state === 'in_progress') return _('In progress');
 		return state;
 	}
 
-	isFullSync(steps: string[]) {
+	public isFullSync(steps: string[]) {
 		return steps.includes('update_remote') && steps.includes('delete_remote') && steps.includes('delta');
 	}
 
-	async lockErrorStatus_() {
+	private async lockErrorStatus_() {
 		const locks = await this.lockHandler().locks();
 		const currentDate = await this.lockHandler().currentDate();
 
 		const hasActiveExclusiveLock = await hasActiveLock(locks, currentDate, this.lockHandler().lockTtl, LockType.Exclusive);
 		if (hasActiveExclusiveLock) return 'hasExclusiveLock';
 
-		const hasActiveSyncLock = await hasActiveLock(locks, currentDate, this.lockHandler().lockTtl, LockType.Sync, this.lockClientType(), this.clientId_);
-		if (!hasActiveSyncLock) return 'syncLockGone';
+		if (this.lockHandler().enabled) {
+			const hasActiveSyncLock = await hasActiveLock(locks, currentDate, this.lockHandler().lockTtl, LockType.Sync, this.lockClientType(), this.clientId_);
+			if (!hasActiveSyncLock) return 'syncLockGone';
+		}
 
 		return '';
 	}
@@ -339,10 +392,11 @@ export default class Synchronizer {
 		return localInfo;
 	}
 
-	private async apiCall(fnName: string, ...args: any[]) {
+	private async apiCall(fnName: string, ...args: unknown[]) {
 		if (this.syncTargetIsLocked_) throw new JoplinError('Sync target is locked - aborting API call', 'lockError');
 
 		try {
+			// eslint-disable-next-line @typescript-eslint/no-explicit-any -- FileApi exposes many methods with heterogeneous shapes (get/put/list/delete/multiPut/...); dispatching by name keeps the call generic across drivers
 			const output = await (this.api() as any)[fnName](...args);
 			return output;
 		} catch (error) {
@@ -358,16 +412,34 @@ export default class Synchronizer {
 		}
 	}
 
+	// Releases held-back items that would now be uploaded encrypted, or that the user confirmed for this run. Apart from
+	// the delta step applying a remote change, this is the only place they're released. serializeForSync checks each
+	// item again before it's uploaded.
+	private async releasePlaintextUploadHeldBackItems(syncTargetId: number, confirmations: PlaintextUploadConfirmations) {
+		const shares = this.shareService_ ? this.shareService_.shares : [];
+		const releasedIds: string[] = [];
+
+		for (const item of await loadPlaintextUploadHeldBackItems(syncTargetId)) {
+			if (!mustConfirmPlaintextUploads() || confirmations.has(item.id) || getPlaintextUploadReason(item, shares) === PlaintextUploadReason.None) {
+				releasedIds.push(item.id);
+			}
+		}
+
+		if (releasedIds.length) logger.info(`Releasing ${releasedIds.length} items held back from upload: ${releasedIds.join(', ')}`);
+		await BaseItem.releasePlaintextUploadHeldBackItems(syncTargetId, releasedIds);
+		return releasedIds;
+	}
+
 	// Synchronisation is done in three major steps:
 	//
 	// 1. UPLOAD: Send to the sync target the items that have changed since the last sync.
 	// 2. DELETE_REMOTE: Delete on the sync target, the items that have been deleted locally.
 	// 3. DELTA: Find on the sync target the items that have been modified or deleted and apply the changes locally.
-	public async start(options: any = null) {
+	public async start(options: SyncStartOptions = null) {
 		if (!options) options = {};
 
-		if (this.state() != 'idle') {
-			const error: any = new Error(sprintf('Synchronisation is already in progress. State: %s', this.state()));
+		if (this.state() !== 'idle') {
+			const error = new Error(sprintf('Synchronisation is already in progress. State: %s', this.state())) as Error & { code: string };
 			error.code = 'alreadyStarted';
 			throw error;
 		}
@@ -389,27 +461,26 @@ export default class Synchronizer {
 		this.syncTargetIsLocked_ = false;
 		this.cancelling_ = false;
 
-		// const masterKeysBefore = await MasterKey.count();
-		// let hasAutoEnabledEncryption = false;
-
 		const synchronizationId = time.unixMs().toString();
 
-		const outputContext = Object.assign({}, lastContext);
+		const outputContext = { ...lastContext };
 
 		this.progressReport_.startTime = time.unixMs();
 
 		this.dispatch({ type: 'SYNC_STARTED' });
-		eventManager.emit('syncStart');
+		eventManager.emit(EventName.SyncStart);
 
-		this.logSyncOperation('starting', null, null, `Starting synchronisation to target ${syncTargetId}... supportsAccurateTimestamp = ${this.api().supportsAccurateTimestamp}; supportsMultiPut = ${this.api().supportsMultiPut} [${synchronizationId}]`);
+		this.logSyncOperation('starting', null, null, `Starting synchronisation to target ${syncTargetId}... supportsAccurateTimestamp = ${this.api().supportsAccurateTimestamp}; supportsMultiPut = ${this.api().supportsMultiPut}} [${synchronizationId}]`);
 
-		const handleCannotSyncItem = async (ItemClass: any, syncTargetId: any, item: any, cannotSyncReason: string, itemLocation: any = null) => {
+		// eslint-disable-next-line @typescript-eslint/no-explicit-any -- item is the per-type entity (NoteEntity / FolderEntity / ResourceEntity / TagEntity) - matches BaseItem.saveSyncDisabled signature
+		const handleCannotSyncItem = async (ItemClass: typeof BaseItem, syncTargetId: number, item: any, cannotSyncReason: string, itemLocation: number = null) => {
 			await ItemClass.saveSyncDisabled(syncTargetId, item, cannotSyncReason, itemLocation);
-			this.dispatch({ type: 'SYNC_HAS_DISABLED_SYNC_ITEMS' });
 		};
 
-		const resourceRemotePath = (resourceId: string) => {
-			return `${Dirnames.Resources}/${resourceId}`;
+		const getConflictType = (conflictedItem: BaseItemEntity) => {
+			if (conflictedItem.type_ === ModelType.Note) return SyncAction.NoteConflict;
+			if (conflictedItem.type_ === ModelType.Resource) return SyncAction.ResourceConflict;
+			return SyncAction.ItemConflict;
 		};
 
 		// We index resources before sync mostly to flag any potential orphan
@@ -427,53 +498,177 @@ export default class Synchronizer {
 			logger.error('Error indexing resources:', error);
 		}
 
-		// Before synchronising make sure all share_id properties are set
-		// correctly so as to share/unshare the right items.
-		await Folder.updateAllShareIds(this.resourceService());
-
-		const itemUploader = new ItemUploader(this.api(), this.apiCall);
+		// Before syncing, we run the share service maintenance, which is going
+		// to fetch share invitations and clear share_ids for unshared items, if any.
+		if (this.shareService_) {
+			try {
+				await this.shareService_.maintenance();
+			} catch (error) {
+				logger.error('Could not run share service maintenance:', error);
+			}
+		}
 
 		let errorToThrow = null;
 		let syncLock = null;
+		let hasCaughtError = false;
+		// Confirmations that this sync took but didn't use, which are kept if the upload step doesn't finish
+		const unusedPlaintextUploadConfirmations = new Map<string, number|null>();
 
 		try {
+			// Before synchronising make sure all share_id properties are set
+			// correctly so as to share/unshare the right items.
+			try {
+				await Folder.updateAllShareIds(this.resourceService(), this.shareService_ ? this.shareService_.shares : []);
+				if (this.shareService_) await this.shareService_.checkShareConsistency();
+			} catch (error) {
+				if (error && error.code === ErrorCode.IsReadOnly) {
+					// We ignore it because the functions above tried to modify a
+					// read-only item and failed. Normally it shouldn't happen since
+					// the UI should prevent, but if there's a bug in the UI or some
+					// other issue we don't want sync to fail because of this.
+					logger.error('Could not update share because an item is readonly:', error);
+				} else {
+					throw error;
+				}
+			}
+
+			const confirmedPlaintextUploads = new Map<string, number|null>();
+			const itemUploader = new ItemUploader(this.api(), this.apiCall, confirmedPlaintextUploads);
+
 			await this.api().initialize();
 			this.api().setTempDirName(Dirnames.Temp);
 
 			try {
+				// Checked before anything is uploaded so a key without an id never reaches the target. The CLI cannot create or reset
+				// a note lock key or run a migration: it adopts the target's key, and a migration it would need (its locked notes
+				// meeting a different key, for example after switching the sync target) stops its sync. Revisit if it gains these.
+				checkNoteLockKeyMigrationId(localSyncInfo(), false);
+
 				let remoteInfo = await fetchSyncInfo(this.api());
-				logger.info('Sync target remote info:', remoteInfo);
+				logger.info('Sync target remote info:', remoteInfo.filterSyncInfo());
+				eventManager.emit(EventName.SessionEstablished);
+
+				let syncTargetIsNew = false;
 
 				if (!remoteInfo.version) {
 					logger.info('Sync target is new - setting it up...');
+					Setting.setValue('sync.lastRemoteSyncInfo', '');
 					await this.migrationHandler().upgrade(Setting.value('syncVersion'));
 					remoteInfo = await fetchSyncInfo(this.api());
+					syncTargetIsNew = true;
 				}
 
 				logger.info('Sync target is already setup - checking it...');
 
 				await this.migrationHandler().checkCanSync(remoteInfo);
 
-				let localInfo = await localSyncInfo();
+				const appVersion = shim.appVersion();
+				if (appVersion !== 'unknown') checkIfCanSync(remoteInfo, appVersion);
 
-				logger.info('Sync target local info:', localInfo);
+				let localInfo = localSyncInfo();
+				// Read in the same tick as the key, so a reset landing mid-sync is seen whole or not at all.
+				const noteLockPasswordReset = Setting.value('noteLock.passwordReset');
+				const noteLockKeyIdToReset = Setting.value('noteLock.keyIdToReset');
+				logger.info('Sync target local info:', localInfo.filterSyncInfo());
 
 				localInfo = await this.setPpkIfNotExist(localInfo, remoteInfo);
+
+				if (syncTargetIsNew && localInfo.activeMasterKeyId) {
+					localInfo = setMasterKeyHasBeenUsed(localInfo, localInfo.activeMasterKeyId);
+				}
+
+				checkNoteLockKeyMigrationId(remoteInfo, true);
+				const hasLockedNotes = await Note.hasLockedNotes();
+				// A reset only overwrites the target key it replaced, so a target reset elsewhere since then wins.
+				const resetPropagates = noteLockPasswordReset && (!remoteInfo.noteLockKey || remoteInfo.noteLockKey.id === noteLockKeyIdToReset);
+				const staleReset = noteLockPasswordReset && !resetPropagates;
+				const notesUseParkedKey = await parkedNoteLockKeyInUse();
+				const hadParkedKey = !!noteLockKeyConflict();
+				// Read again after the await: a migration may have finished meanwhile. A running one is checked in the same tick
+				// as the conflict, so it cannot start in between.
+				checkNoteLockKeyConflict(localSyncInfo(), remoteInfo, hasLockedNotes, staleReset, notesUseParkedKey || NoteLockSession.instance().isMigrating());
+				// The target no longer conflicts, so a banner left by an earlier run with nothing moved has nothing to retry.
+				if (hadParkedKey) this.dispatch({ type: 'NOTE_LOCK_MIGRATION_STATUS_SET', value: null });
 
 				// console.info('LOCAL', localInfo);
 				// console.info('REMOTE', remoteInfo);
 
+				const saveLastSyncInfo = (local: SyncInfo, remote: SyncInfo) => {
+					Setting.setValue('sync.lastLocalSyncInfo', local.serialize());
+					Setting.setValue('sync.lastRemoteSyncInfo', remote.serialize());
+					Setting.setValue('sync.lastRemoteSyncInfo.target', syncTargetId);
+				};
+				const loadLastSyncInfo = (key: 'lastLocalSyncInfo'|'lastRemoteSyncInfo') => {
+					if (key === 'lastRemoteSyncInfo') {
+						// If the sync target has changed, the cached lastRemoteSyncInfo probably isn't
+						// an old version of the remote sync info. Ignore it to avoid incorrectly marking
+						// all remote keys as changed:
+						const lastTarget = Setting.value('sync.lastRemoteSyncInfo.target');
+						if (lastTarget !== syncTargetId) {
+							return undefined;
+						}
+					}
+
+					const serialized = Setting.value(`sync.${key}`);
+					return serialized ? new SyncInfo(serialized) : undefined;
+				};
+
+				let reconciledNoteLockKeyId = localInfo.noteLockKey?.id;
 				if (!syncInfoEquals(localInfo, remoteInfo)) {
-					const newInfo = mergeSyncInfos(localInfo, remoteInfo);
+					// The merge works from localInfo, which a key change since it was read would make stale.
+					checkNoteLockKeyUnchanged(localInfo);
+					let newInfo: SyncInfo;
+					try {
+						newInfo = mergeSyncInfos({
+							s1: localInfo,
+							s2: remoteInfo,
+							lastS1: loadLastSyncInfo('lastLocalSyncInfo'),
+							lastS2: loadLastSyncInfo('lastRemoteSyncInfo'),
+							resetPropagates,
+							hasLocalLockedNotes: hasLockedNotes,
+						});
+					} catch (error) {
+						saveLastSyncInfo(localInfo, remoteInfo);
+						throw error;
+					}
+					if (newInfo.activeMasterKeyId) newInfo = setMasterKeyHasBeenUsed(newInfo, newInfo.activeMasterKeyId);
 					const previousE2EE = localInfo.e2ee;
 					logger.info('Sync target info differs between local and remote - merging infos: ', newInfo.toObject());
 
+					// The checks above let the target key replace the local one, so it is adopted before the upload: a note locked
+					// from now on is encrypted with the key the target holds.
+					if (localInfo.noteLockKey && newInfo.noteLockKey?.id !== localInfo.noteLockKey.id) {
+						const adoptedInfo = localSyncInfo();
+						adoptedInfo.noteLockKey = localInfo.noteLockKey = newInfo.noteLockKey;
+						adoptedInfo.syncMigrationId = localInfo.syncMigrationId = newInfo.syncMigrationId;
+						saveLocalSyncInfo(adoptedInfo);
+					}
+
 					await this.lockHandler().acquireLock(LockType.Exclusive, this.lockClientType(), this.clientId_, { clearExistingSyncLocksFromTheSameClient: true });
+					// Must stay immediately before the upload. Sync locks are disabled (the lock above does nothing), so another device can
+					// upload its own info.json after this sync fetched the target's, for example a password reset, which the upload below
+					// would revert to the old key.
+					checkRemoteNoteLockKeyUnchanged(remoteInfo, await fetchSyncInfo(this.api()));
 					await uploadSyncInfo(this.api(), newInfo);
+					// A reset or password change on this device during the upload would be overwritten by the save below.
+					checkNoteLockKeyUnchanged(localInfo);
 					await saveLocalSyncInfo(newInfo);
+					reconciledNoteLockKeyId = newInfo.noteLockKey?.id;
+					saveLastSyncInfo(newInfo, newInfo);
 					await this.lockHandler().releaseLock(LockType.Exclusive, this.lockClientType(), this.clientId_);
 
 					// console.info('NEW', newInfo);
+
+					// Only copy a synced revisionService.* value back to the local
+					// Setting when it carries a real timestamp; a timestamp of 0
+					// means no client has explicitly set it, so we must not
+					// overwrite a customised local value with a migration default.
+					if (newInfo.revisionServiceEnabled !== localInfo.revisionServiceEnabled && newInfo.keyTimestamp('revisionServiceEnabled') > 0) {
+						Setting.setValue('revisionService.enabled', newInfo.revisionServiceEnabled);
+					}
+					if (newInfo.revisionServiceTtlDays !== localInfo.revisionServiceTtlDays && newInfo.keyTimestamp('revisionServiceTtlDays') > 0) {
+						Setting.setValue('revisionService.ttlDays', newInfo.revisionServiceTtlDays);
+					}
 
 					if (newInfo.e2ee !== previousE2EE) {
 						if (newInfo.e2ee) {
@@ -484,11 +679,76 @@ export default class Synchronizer {
 						}
 					}
 				} else {
+					saveLastSyncInfo(localInfo, remoteInfo);
 					// Set it to remote anyway so that timestamps are the same
 					// Note: that's probably not needed anymore?
 					// await uploadSyncInfo(this.api(), remoteInfo);
+
+					// A reset that landed mid-sync keeps its flag for the next sync.
+					if (noteLockPasswordReset) checkNoteLockKeyUnchanged(localInfo);
 				}
+
+				// Either the reset key is on the target now or a different lineage replaced it, so the flag is spent. A reset
+				// that landed after the local save replaces the key the target holds now, so it keeps its flag.
+				if (noteLockPasswordReset) {
+					if (localSyncInfo().noteLockKey?.id === reconciledNoteLockKeyId) {
+						Setting.setValue('noteLock.passwordReset', false);
+						Setting.setValue('noteLock.keyIdToReset', '');
+					} else {
+						Setting.setValue('noteLock.keyIdToReset', reconciledNoteLockKeyId ?? '');
+					}
+				}
+
+				const assertValidPpk = async () => {
+					const ppk = localSyncInfo().ppk;
+					if (!ppk) return;
+					const serializedPpk = JSON.stringify(ppk);
+					const lastCheck = Setting.value('sync.lastPpkConsistencyCheck');
+					const onMustFixPpk = (mustFix: boolean) => {
+						Setting.setValue('sync.lastPpkConsistencyCheck', { valid: !mustFix, ppk: JSON.stringify(ppk) });
+						this.dispatch({ type: 'MUST_FIX_PPK', value: mustFix });
+					};
+
+					// Checking the PPK takes time. Skip it where possible.
+					if (lastCheck.ppk === serializedPpk && lastCheck.valid) return;
+
+					const masterPassword = getMasterPassword(false);
+					const masterPasswordValidForPrivateKey = (
+						!!masterPassword && await ppkPasswordIsValid(this.encryptionService(), ppk, masterPassword)
+					);
+					const masterPasswordValidForActiveKey = async () => {
+						if (!masterPassword) return false;
+						const activeKey = getActiveMasterKey();
+						if (!activeKey) return false;
+						return await this.encryptionService().checkMasterKeyPassword(activeKey, masterPassword);
+					};
+
+					if (masterPasswordValidForPrivateKey) {
+						if (!await isPublicPrivateKeyPairValid(this.encryptionService(), ppk, masterPassword)) {
+							onMustFixPpk(true);
+							throw new JoplinError('Incorrect public key: The public key may be corrupt or no longer match the private key.');
+						}
+
+						onMustFixPpk(false);
+					} else if (await masterPasswordValidForActiveKey()) {
+						onMustFixPpk(true);
+						throw new JoplinError('Invalid public-private key pair: The master password decrypts the active master key, but not the private key.');
+					} else {
+						logger.debug('Skipping PPK check: Master password is not set or is invalid for the new PPK.');
+						this.dispatch({ type: 'MUST_FIX_PPK', value: false });
+					}
+				};
+
+				this.dispatch({ type: 'MUST_RESOLVE_E2EE_ENABLED_CONFLICT', value: false });
+				await assertValidPpk();
+				this.dispatch({ type: 'MUST_FIX_PPK', value: false });
 			} catch (error) {
+				if (error.code === 403) {
+					this.dispatch({ type: 'MUST_AUTHENTICATE', value: true });
+				}
+				if (error.code === 'e2eeEnabledStateConflict') {
+					this.dispatch({ type: 'MUST_RESOLVE_E2EE_ENABLED_CONFLICT', value: true });
+				}
 				if (error.code === 'outdatedSyncTarget') {
 					Setting.setValue('sync.upgradeState', Setting.SYNC_UPGRADE_STATE_SHOULD_DO);
 				}
@@ -497,7 +757,7 @@ export default class Synchronizer {
 
 			syncLock = await this.lockHandler().acquireLock(LockType.Sync, this.lockClientType(), this.clientId_);
 
-			this.lockHandler().startAutoLockRefresh(syncLock, (error: any) => {
+			this.lockHandler().startAutoLockRefresh(syncLock, (error: Error) => {
 				logger.warn('Could not refresh lock - cancelling sync. Error was:', error);
 				this.syncTargetIsLocked_ = true;
 				void this.cancel();
@@ -510,23 +770,36 @@ export default class Synchronizer {
 			// ========================================================================
 
 			if (syncSteps.indexOf('delete_remote') >= 0) {
-				const deletedItems = await BaseItem.deletedItems(syncTargetId);
-				for (let i = 0; i < deletedItems.length; i++) {
-					if (this.cancelling()) break;
-
-					const item = deletedItems[i];
-					const path = BaseItem.systemPath(item.item_id);
-					this.logSyncOperation('deleteRemote', null, { id: item.item_id }, 'local has been deleted');
-					await this.apiCall('delete', path);
-
-					if (item.item_type === BaseModel.TYPE_RESOURCE) {
-						const remoteContentPath = resourceRemotePath(item.item_id);
-						await this.apiCall('delete', remoteContentPath);
-					}
-
-					await BaseItem.remoteDeletedItem(syncTargetId, item.item_id);
-				}
+				await syncDeleteStep(
+					syncTargetId,
+					() => {
+						return this.cancelling();
+					},
+					(action, local, logSyncOperation, message, actionCount) => {
+						this.logSyncOperation(action, local, logSyncOperation, message, actionCount);
+					},
+					(fnName, ...args) => {
+						return this.apiCall(fnName, ...args);
+					},
+					this.api(),
+					action => { return this.dispatch(action); },
+				);
 			} // DELETE_REMOTE STEP
+
+			// Items that are no longer held back from sync, but were until recently. Set by the upload step to the items it released from being held back.
+			let releasedHeldBackIds = new Set<string>();
+
+			// Other clients can't see that a note that can't be uploaded links to the attachment, so they may delete it as an
+			// orphan.
+			const shouldRecreateDeletedResource = async (resourceId: string) => {
+				const hasDownloaded = (await Resource.localState(resourceId)).fetch_status === Resource.FETCH_STATUS_DONE;
+				if (!hasDownloaded) return false;
+
+				const noteIds = await NoteResource.associatedNoteIds(resourceId);
+				// Notes released in this run count too, since the deletion can predate their upload.
+				if (noteIds.some(id => releasedHeldBackIds.has(id))) return true;
+				return (await BaseItem.syncDisabledIdsAmong(syncTargetId, noteIds)).length > 0;
+			};
 
 			// ========================================================================
 			// 1. UPLOAD
@@ -536,52 +809,79 @@ export default class Synchronizer {
 			// ========================================================================
 
 			if (syncSteps.indexOf('update_remote') >= 0) {
+				for (const [id, updatedTime] of this.pendingPlaintextUploadConfirmations_) {
+					confirmedPlaintextUploads.set(id, updatedTime);
+					unusedPlaintextUploadConfirmations.set(id, updatedTime);
+				}
+				this.pendingPlaintextUploadConfirmations_.clear();
+				releasedHeldBackIds = new Set(await this.releasePlaintextUploadHeldBackItems(syncTargetId, confirmedPlaintextUploads));
+
 				const donePaths: string[] = [];
 
 				const completeItemProcessing = (path: string) => {
 					donePaths.push(path);
+					// Anything left to upload afterwards in this run, such as the text of an auto-merged conflict, is held
+					// back again
+					const id = BaseItem.pathToId(path);
+					confirmedPlaintextUploads.delete(id);
+					unusedPlaintextUploadConfirmations.delete(id);
 				};
 
 				while (true) {
 					if (this.cancelling()) break;
 
-					const result = await BaseItem.itemsThatNeedSync(syncTargetId);
+					const result = await BaseItem.itemsThatNeedSync(syncTargetId, 100, () => this.cancelling());
 					const locals = result.items;
 
-					await itemUploader.preUploadItems(result.items.filter((it: any) => result.neverSyncedItemIds.includes(it.id)));
+					await itemUploader.preUploadItems(result.items.filter(it => result.neverSyncedItemIds.includes(it.id)));
 
 					for (let i = 0; i < locals.length; i++) {
 						if (this.cancelling()) break;
 
 						let local = locals[i];
-						const ItemClass: typeof BaseItem = BaseItem.itemClass(local);
+						const ItemClass = BaseItem.itemClass(local);
 						const path = BaseItem.systemPath(local);
 
 						// Safety check to avoid infinite loops.
 						// - In fact this error is possible if the item is marked for sync (via sync_time or force_sync) while synchronisation is in
-						//   progress. In that case exit anyway to be sure we aren't in a loop and the item will be re-synced next time.
+						//   progress. When force_sync is not true, this is because the user is typing while the sync is running, so we should continue
+						//   looping, as we don't want the sync to stop when there are still un-synced outgoing changes, otherwise this creates a race condition
+						//   on mobile, where additional changes made during upload are not synced and don't trigger another sync, whereas a change made immediately
+						//   after the sync has finished will trigger another sync. Once the user has stopped typing, it can then break out of the loop and continue
+						//   the rest of the process.
 						// - It can also happen if the item is directly modified in the sync target, and set with an update_time in the future. In that case,
 						//   the local sync_time will be updated to Date.now() but on the next loop it will see that the remote item still has a date ahead
 						//   and will see a conflict. There's currently no automatic fix for this - the remote item on the sync target must be fixed manually
 						//   (by setting an updated_time less than current time).
-						if (donePaths.indexOf(path) >= 0) throw new JoplinError(sprintf('Processing a path that has already been done: %s. sync_time was not updated? Remote item has an updated_time in the future?', path), 'processingPathTwice');
+						if (donePaths.indexOf(path) >= 0) {
+							const syncItem = await BaseItem.syncItem(syncTargetId, local.id, { fields: ['force_sync'] });
+							if (local.updated_time > time.unixMs() + Day) {
+								throw new Error(sprintf('Remote item %s has an updated_time in the future', path));
+							} else if (local.updated_time > time.unixMs()) {
+								throw new JoplinError(sprintf('Processing a path that has already been done: %s. Remote item has an updated_time in the future', path), 'processingPathTwice');
+							} else if (syncItem.force_sync) {
+								throw new JoplinError(sprintf('Processing a path that has already been done: %s. Item was marked for sync using force_sync', path), 'processingPathTwice');
+							} else {
+								throw new JoplinError(sprintf('Processing a path that has already been done: %s. The user is making changes while the sync is in progress', path), 'changedDuringSync');
+							}
+						}
 
 						const remote: RemoteItem = result.neverSyncedItemIds.includes(local.id) ? null : await this.apiCall('stat', path);
-						let action = null;
-
+						let action: SyncAction = null;
+						let itemIsReadOnly = false;
 						let reason = '';
 						let remoteContent = null;
 
-						const getConflictType = (conflictedItem: any) => {
-							if (conflictedItem.type_ === BaseModel.TYPE_NOTE) return 'noteConflict';
-							if (conflictedItem.type_ === BaseModel.TYPE_RESOURCE) return 'resourceConflict';
-							return 'itemConflict';
-						};
-
 						if (!remote) {
 							if (!local.sync_time) {
-								action = 'createRemote';
+								action = SyncAction.CreateRemote;
 								reason = 'remote does not exist, and local is new and has never been synced';
+							} else if (local.type_ === ModelType.Resource && await shouldRecreateDeletedResource(local.id)) {
+								// Upload as a new item: Without this, only the metadata (not the blob) is uploaded.
+								await BaseItem.resetSyncTime(syncTargetId, local.id);
+								local = { ...local, sync_time: 0 };
+								action = SyncAction.CreateRemote;
+								reason = 'remote has been deleted, but a note that cannot be uploaded links to it';
 							} else {
 								// Note or item was modified after having been deleted remotely
 								// "itemConflict" is for all the items except the notes, which are dealt with in a special way
@@ -591,7 +891,7 @@ export default class Synchronizer {
 						} else {
 							// Note: in order to know the real updated_time value, we need to load the content. In theory we could
 							// rely on the file timestamp (in remote.updated_time) but in practice it's not accurate enough and
-							// can lead to conflicts (for example when the file timestamp is slightly ahead of it's real
+							// can lead to conflicts (for example when the file timestamp is slightly ahead of its real
 							// updated_time). updated_time is set and managed by clients so it's always accurate.
 							// Same situation below for updateLocal.
 							//
@@ -605,18 +905,18 @@ export default class Synchronizer {
 							// a few seconds ahead of what it was set with setTimestamp()
 							try {
 								remoteContent = await this.apiCall('get', path);
+								if (!remoteContent) throw new Error(`Got metadata for path but could not fetch content: ${path}`);
+								remoteContent = await BaseItem.unserializeAndValidate({ content: remoteContent, itemPath: path });
 							} catch (error) {
-								if (error.code === 'rejectedByTarget') {
+								if (error.code === 'rejectedByTarget' || error.code === 'malformedItem') {
 									this.progressReport_.errors.push(error);
-									logger.warn(`Rejected by target: ${path}: ${error.message}`);
+									logger.warn(`Skipping item from sync target: ${path}: ${error.message}`);
 									completeItemProcessing(path);
 									continue;
 								} else {
 									throw error;
 								}
 							}
-							if (!remoteContent) throw new Error(`Got metadata for path but could not fetch content: ${path}`);
-							remoteContent = await BaseItem.unserialize(remoteContent);
 
 							if (remoteContent.updated_time > local.sync_time) {
 								// Since, in this loop, we are only dealing with items that require sync, if the
@@ -625,8 +925,22 @@ export default class Synchronizer {
 								action = getConflictType(local);
 								reason = 'both remote and local have changes';
 							} else {
-								action = 'updateRemote';
+								action = SyncAction.UpdateRemote;
 								reason = 'local has changes';
+
+								const wouldBeHeldBack = mustConfirmPlaintextUploads()
+									&& getPlaintextUploadReason(local, this.shareService_?.shares ?? []) !== PlaintextUploadReason.None
+									&& !confirmedPlaintextUploads.has(local.id);
+								if (wouldBeHeldBack && await ItemClass.plaintextUploadRevealsNothingNew(local, remoteContent)) {
+									confirmedPlaintextUploads.set(local.id, local.updated_time);
+								}
+							}
+						}
+
+						if (action === SyncAction.NoteConflict && remote && (local as NoteEntity).is_conflict) {
+							if ((local as NoteEntity).updated_time > remoteContent.updated_time) {
+								action = SyncAction.UpdateRemote;
+								reason = 'conflict note has conflicting remote changes; local version is newer';
 							}
 						}
 
@@ -638,7 +952,7 @@ export default class Synchronizer {
 
 						this.logSyncOperation(action, local, remote, reason);
 
-						if (local.type_ == BaseModel.TYPE_RESOURCE && (action == 'createRemote' || action === 'updateRemote')) {
+						if (local.type_ === BaseModel.TYPE_RESOURCE && (action === SyncAction.CreateRemote || action === SyncAction.UpdateRemote)) {
 							const localState = await Resource.localState(local.id);
 							if (localState.fetch_status !== Resource.FETCH_STATUS_DONE) {
 								// This condition normally shouldn't happen
@@ -654,7 +968,7 @@ export default class Synchronizer {
 								//   up in this place either, because the action
 								//   cannot be createRemote (because the
 								//   resource has not been created locally) or
-								//   updateRemote (because a resouce cannot be
+								//   updateRemote (because a resource cannot be
 								//   modified locally unless the blob is present
 								//   too).
 								//
@@ -679,20 +993,35 @@ export default class Synchronizer {
 							} else {
 								try {
 									const remoteContentPath = resourceRemotePath(local.id);
-									const result = await Resource.fullPathForSyncUpload(local);
+									const result = await Resource.fullPathForSyncUpload(local, confirmedPlaintextUploads);
 									const resource = result.resource;
-									local = resource as any;
+									local = resource as typeof local;
 									const localResourceContentPath = result.path;
 
 									if (resource.size >= 10 * 1000 * 1000) {
 										logger.warn(`Uploading a large resource (resourceId: ${local.id}, size:${resource.size} bytes) which may tie up the sync process.`);
 									}
 
-									await this.apiCall('put', remoteContentPath, null, { path: localResourceContentPath, source: 'file', shareId: resource.share_id });
+									// We skip updating the blob if it hasn't
+									// been modified since the last sync. In
+									// that case, it means the resource metadata
+									// (title, filename, etc.) has been changed,
+									// but not the data blob.
+									const syncItem = await BaseItem.syncItem(syncTargetId, resource.id, { fields: ['sync_time', 'force_sync'] });
+									if (!syncItem || syncItem.sync_time < resource.blob_updated_time || syncItem.force_sync) {
+										await this.apiCall('put', remoteContentPath, null, { path: localResourceContentPath, source: 'file', shareId: resource.share_id });
+									}
 								} catch (error) {
-									if (isCannotSyncError(error)) {
+									if (error && error.code === ErrorCode.PlaintextUploadNotConfirmed) {
+										await handleCannotSyncItem(ItemClass, syncTargetId, local, error.code);
+										action = null;
+									} else if (isCannotSyncError(error)) {
 										await handleCannotSyncItem(ItemClass, syncTargetId, local, error.message);
 										action = null;
+									} else if (error && error.code === ErrorCode.IsReadOnly) {
+										action = getConflictType(local);
+										itemIsReadOnly = true;
+										logger.info('Resource is readonly and cannot be modified - handling it as a conflict:', local);
 									} else {
 										throw error;
 									}
@@ -700,14 +1029,22 @@ export default class Synchronizer {
 							}
 						}
 
-						if (action == 'createRemote' || action == 'updateRemote') {
+						if (action === SyncAction.CreateRemote || action === SyncAction.UpdateRemote) {
 							let canSync = true;
 							try {
 								if (this.testingHooks_.indexOf('notesRejectedByTarget') >= 0 && local.type_ === BaseModel.TYPE_NOTE) throw new JoplinError('Testing rejectedByTarget', 'rejectedByTarget');
+								if (this.testingHooks_.indexOf('itemIsReadOnly') >= 0) throw new JoplinError('Testing isReadOnly', ErrorCode.IsReadOnly);
 								await itemUploader.serializeAndUploadItem(ItemClass, path, local);
 							} catch (error) {
 								if (error && error.code === 'rejectedByTarget') {
 									await handleCannotSyncItem(ItemClass, syncTargetId, local, error.message);
+									canSync = false;
+								} else if (error && error.code === ErrorCode.PlaintextUploadNotConfirmed) {
+									await handleCannotSyncItem(ItemClass, syncTargetId, local, error.code);
+									canSync = false;
+								} else if (error && error.code === ErrorCode.IsReadOnly) {
+									action = getConflictType(local);
+									itemIsReadOnly = true;
 									canSync = false;
 								} else {
 									throw error;
@@ -733,86 +1070,46 @@ export default class Synchronizer {
 								// on it (instead it uses a more reliable `context` object) and the itemsThatNeedSync loop
 								// above also doesn't use it because it fetches the whole remote object and read the
 								// more reliable 'updated_time' property. Basically remote.updated_time is deprecated.
+								// 2025-08-27: remote.updated_time can now be utilised by the basic delta when using a sync target
+								// where the 'server' is actually the same device that is running the client eg. file system sync.
+								// This is required to correctly detect updated objects where an external sync service is being
+								// used in combination with Joplin, as there are essentially multiple sources of truth, rather
+								// than just one. So we can't rely on the server always containing the latest remote changes
+								// during synchronization, as new changes can be later added which have a timestamp in the past.
+								// In this scenario, we don't know the exact timestamp to specify for remoteItemUpdatedTime upon
+								// uploading. So we can leave it unspecified and then on the next run of the delta step, it will
+								// get set there
 
-								await ItemClass.saveSyncTime(syncTargetId, local, local.updated_time);
-							}
-						} else if (action == 'itemConflict') {
-							// ------------------------------------------------------------------------------
-							// For non-note conflicts, we take the remote version (i.e. the version that was
-							// synced first) and overwrite the local content.
-							// ------------------------------------------------------------------------------
+								// A clean upload leaves no pending conflict, so the link is cleared too
+								const uploadedBase = local.type_ === BaseModel.TYPE_NOTE ? {
+									base_body: (local as NoteEntity).body ?? '',
+									base_title: (local as NoteEntity).title ?? '',
+									base_conflict_note_id: '',
+								} : null;
 
-							if (remote) {
-								local = remoteContent;
-
-								const syncTimeQueries = BaseItem.updateSyncTimeQueries(syncTargetId, local, time.unixMs());
-								await ItemClass.save(local, { autoTimestamp: false, changeSource: ItemChange.SOURCE_SYNC, nextQueries: syncTimeQueries });
-							} else {
-								await ItemClass.delete(local.id, {
-									changeSource: ItemChange.SOURCE_SYNC,
-									trackDeleted: false,
-								});
-							}
-						} else if (action == 'noteConflict') {
-							// ------------------------------------------------------------------------------
-							// First find out if the conflict matters. For example, if the conflict is on the title or body
-							// we want to preserve all the changes. If it's on todo_completed it doesn't really matter
-							// so in this case we just take the remote content.
-							// ------------------------------------------------------------------------------
-
-							let mustHandleConflict = true;
-							if (remoteContent) {
-								mustHandleConflict = Note.mustHandleConflict(local, remoteContent);
-							}
-
-							// ------------------------------------------------------------------------------
-							// Create a duplicate of local note into Conflicts folder
-							// (to preserve the user's changes)
-							// ------------------------------------------------------------------------------
-
-							if (mustHandleConflict) {
-								await Note.createConflictNote(local, ItemChange.SOURCE_SYNC);
-							}
-						} else if (action == 'resourceConflict') {
-							// ------------------------------------------------------------------------------
-							// Unlike notes we always handle the conflict for resources
-							// ------------------------------------------------------------------------------
-
-							await Resource.createConflictResourceNote(local);
-
-							if (remote) {
-								// The local content we have is no longer valid and should be re-downloaded
-								await Resource.setLocalState(local.id, {
-									fetch_status: Resource.FETCH_STATUS_IDLE,
-								});
+								await ItemClass.saveSyncTime(syncTargetId, local, local.updated_time, 0, uploadedBase);
 							}
 						}
 
-						if (['noteConflict', 'resourceConflict'].includes(action)) {
-							// ------------------------------------------------------------------------------
-							// For note and resource conflicts, the creation of the conflict item is done
-							// differently. However the way the local content is handled is the same.
-							// Either copy the remote content to local or, if the remote content has
-							// been deleted, delete the local content.
-							// ------------------------------------------------------------------------------
-
-							if (remote) {
-								local = remoteContent;
-								const syncTimeQueries = BaseItem.updateSyncTimeQueries(syncTargetId, local, time.unixMs());
-								await ItemClass.save(local, { autoTimestamp: false, changeSource: ItemChange.SOURCE_SYNC, nextQueries: syncTimeQueries });
-
-								if (local.encryption_applied) this.dispatch({ type: 'SYNC_GOT_ENCRYPTED_ITEM' });
-							} else {
-								// Remote no longer exists (note deleted) so delete local one too
-								await ItemClass.delete(local.id, { changeSource: ItemChange.SOURCE_SYNC, trackDeleted: false });
-							}
-						}
+						await handleConflictAction(
+							action,
+							ItemClass,
+							!!remote,
+							remoteContent,
+							local,
+							syncTargetId,
+							itemIsReadOnly,
+							action => this.dispatch(action),
+						);
 
 						completeItemProcessing(path);
 					}
 
 					if (!result.hasMore) break;
 				}
+
+				// Confirmations for items with nothing to upload end with the upload step
+				if (!this.cancelling()) unusedPlaintextUploadConfirmations.clear();
 			} // UPLOAD STEP
 
 			// ------------------------------------------------------------------------
@@ -823,23 +1120,23 @@ export default class Synchronizer {
 			// ------------------------------------------------------------------------
 
 			if (this.downloadQueue_) await this.downloadQueue_.stop();
-			this.downloadQueue_ = new TaskQueue('syncDownload');
-			this.downloadQueue_.logger_ = logger;
+			this.downloadQueue_ = new TaskQueue('syncDownload', logger);
 
 			if (syncSteps.indexOf('delta') >= 0) {
 				// At this point all the local items that have changed have been pushed to remote
-				// or handled as conflicts, so no conflict is possible after this.
+				// or handled as conflicts, so no conflict is possible after this, except for items held back from upload.
 
 				let context = null;
 				let newDeltaContext = null;
-				const localFoldersToDelete = [];
+				const localFoldersToDelete = new Set<string>();
 				let hasCancelled = false;
 				if (lastContext.delta) context = lastContext.delta;
 
 				while (true) {
 					if (this.cancelling() || hasCancelled) break;
 
-					const listResult: any = await this.apiCall('delta', '', {
+					let localItemMetadata: Map<string, RemoteItemMetadata> = null;
+					const listResult: PaginatedList = await this.apiCall('delta', '', {
 						context: context,
 
 						// allItemIdsHandler() provides a way for drivers that don't have a delta API to
@@ -851,17 +1148,34 @@ export default class Synchronizer {
 							return BaseItem.syncedItemIds(syncTargetId);
 						},
 
+						// This is only used by the basic delta
+						allItemMetadataHandler: async () => {
+							localItemMetadata = await BaseItem.remoteItemMetadata(syncTargetId);
+							return localItemMetadata;
+						},
+
 						wipeOutFailSafe: Setting.value('sync.wipeOutFailSafe'),
 
 						logger: logger,
 					});
 
-					const remotes: RemoteItem[] = listResult.items;
+					// Ensure that if the sync target directory has changed, lost access, or has been purged by some external process while the sync is running, that a failsafe error is triggered where info.json and .sync/version.txt can no longer be found
+					// This check is more reliable than checking the count of items alone, as it is possible for sync items become segmented between 2 directories, possibly by the target directory changing during sync
+					// This scenario is possible with OneDrive sync, see https://github.com/laurent22/joplin/issues/11489
+					// This check while the sync is running is only necessary for the delta step of the sync, as this is where local deletions are calculated by comparing the local database and the sync target. These deletions are driven by the listResult field to determine which remote items exist
+					// As long as we check that info.json still exists after each time the listResult field is repopulated, there should not be a risk of unwanted deletions when failsafe is enabled, unless the target directory is directly manipulated by the user
+					await checkSyncTargetIsValid(this.api());
+
+					const remotes = listResult.items;
 
 					this.logSyncOperation('fetchingTotal', null, null, 'Fetching delta items from sync target', remotes.length);
 
 					const remoteIds = remotes.map(r => BaseItem.pathToId(r.path));
 					const locals = await BaseItem.loadItemsByIds(remoteIds);
+					const heldBackSyncTimes = new Map(
+						(await BaseItem.plaintextUploadHeldBackSyncItems(syncTargetId, remoteIds))
+							.map(syncItem => [syncItem.item_id, syncItem.sync_time]),
+					);
 
 					for (const remote of remotes) {
 						if (this.cancelling()) break;
@@ -894,12 +1208,12 @@ export default class Synchronizer {
 							const task = await this.downloadQueue_.waitForResult(path);
 							if (task.error) throw task.error;
 							if (!task.result) return null;
-							return await BaseItem.unserialize(task.result);
+							return await BaseItem.unserializeAndValidate({ content: task.result as string, itemPath: path });
 						};
 
 						const path = remote.path;
 						const remoteId = BaseItem.pathToId(path);
-						let action = null;
+						let action: SyncAction = null;
 						let reason = '';
 						let local = locals.find(l => l.id === remoteId);
 						let ItemClass = null;
@@ -908,33 +1222,70 @@ export default class Synchronizer {
 						try {
 							if (!local) {
 								if (remote.isDeleted !== true) {
-									action = 'createLocal';
+									action = SyncAction.CreateLocal;
 									reason = 'remote exists but local does not';
 									content = await loadContent();
 									ItemClass = content ? BaseItem.itemClass(content) : null;
+								} else {
+									reason = 'skipping: the item was deleted';
 								}
 							} else {
 								ItemClass = BaseItem.itemClass(local);
 								local = ItemClass.filter(local);
-								if (remote.isDeleted) {
-									action = 'deleteLocal';
+								const heldBackSyncTime = heldBackSyncTimes.get(remoteId);
+								if (remote.isDeleted && local.type_ === ModelType.Resource && await shouldRecreateDeletedResource(remoteId)) {
+									// Check that the item was actually deleted to avoid conflicts later on: Joplin Server delta keeps listing
+									// a deletion after the item is created again.
+									if (!await this.apiCall('stat', path)) await BaseItem.resetSyncTime(syncTargetId, remoteId);
+									reason = 'skipping: remote has been deleted, but a note that cannot be uploaded links to it';
+								} else if (
+									heldBackSyncTime !== undefined
+									// Only do conflict handling for changed held back items: A held back item with no local changes
+									// doesn't need to create a conflict. It can go through the normal update path, which also releases it.
+									&& local.updated_time > heldBackSyncTime
+								) {
+									// The local changes can't be uploaded yet, so the remote change is handled as a
+									// conflict here, in the same way as the upload loop does
+									if (!remote.isDeleted) content = await loadContent();
+									if (remote.isDeleted || (content && content.updated_time > heldBackSyncTime)) {
+										action = getConflictType(local);
+										reason = remote.isDeleted ? 'remote has been deleted, but local is held back with changes' : 'both remote and local have changes, and local is held back from upload';
+									} else {
+										reason = 'skipping: local is held back from upload';
+									}
+								} else if (remote.isDeleted) {
+									action = SyncAction.DeleteLocal;
 									reason = 'remote has been deleted';
 								} else {
+									if (localFoldersToDelete.has(remoteId)) {
+										logger.debug('Removing a scheduled folder deletion (', remoteId, '). It was recreated by sync.');
+										localFoldersToDelete.delete(remoteId);
+									}
+
 									if (this.api().supportsAccurateTimestamp && remote.jop_updated_time === local.updated_time) {
 										// Nothing to do, and no need to fetch the content
 									} else {
 										content = await loadContent();
-										if (content && content.updated_time > local.updated_time) {
-											action = 'updateLocal';
+										// Load the latest updated_time, otherwise a change made during a long delta step could overwrite the local version without making a conflict
+										const latestLocalState = await ItemClass.load(remoteId, { fields: ['updated_time'] });
+										const localUpdatedTime = latestLocalState ? latestLocalState.updated_time : local.updated_time;
+										if (content && content.updated_time > localUpdatedTime) {
+											action = SyncAction.UpdateLocal;
 											reason = 'remote is more recent than local';
+										} else if (enableEnhancedBasicDeltaAlgorithm()) {
+											// When the enhanced basic delta algorithm is first used, all items are rescanned and we need to persist the remoteItemUpdatedTime
+											// to set up the initial synced state. This also catches the case if content.updated_time < local.updated_time due to manual manipulation
+											// of the md files, to prevent these items being continually fetched on every sync
+											const syncTime = localItemMetadata.get(local.id)?.sync_time ?? 0;
+											await ItemClass.saveSyncTime(syncTargetId, local, syncTime, remote.updated_time);
 										}
 									}
 								}
 							}
 						} catch (error) {
-							if (error.code === 'rejectedByTarget') {
+							if (error.code === 'rejectedByTarget' || error.code === 'malformedItem') {
 								this.progressReport_.errors.push(error);
-								logger.warn(`Rejected by target: ${path}: ${error.message}`);
+								logger.warn(`Skipping item from sync target: ${path}: ${error.message}`);
 								action = null;
 							} else {
 								error.message = `On file ${path}: ${error.message}`;
@@ -948,7 +1299,16 @@ export default class Synchronizer {
 
 						this.logSyncOperation(action, local, remote, reason);
 
-						if (action == 'createLocal' || action == 'updateLocal') {
+						if (conflictActions.includes(action)) {
+							// Assume readOnly=false: At this point, a conflict action means that the local item has changes
+							// and thus usually isn't read-only. Even if it is, changes will be rejected when the item is
+							// eventually uploaded.
+							const readOnly = false;
+							await handleConflictAction(action, ItemClass, !remote.isDeleted, content, local, syncTargetId, readOnly, action => this.dispatch(action));
+							continue;
+						}
+
+						if (action === SyncAction.CreateLocal || action === SyncAction.UpdateLocal) {
 							if (content === null) {
 								logger.warn(`Remote has been deleted between now and the delta() call? In that case it will be handled during the next sync: ${path}`);
 								continue;
@@ -963,15 +1323,26 @@ export default class Synchronizer {
 							if (!content.user_updated_time) content.user_updated_time = content.updated_time;
 							if (!content.user_created_time) content.user_created_time = content.created_time;
 
+							// The downloaded version becomes the base, so both sides share an ancestor. An
+							// encrypted note carries no title or body, so the base is left empty until the
+							// decryption worker records it
+							const isNote = content.type_ === BaseModel.TYPE_NOTE;
+							const baseVersion = isNote ? {
+								base_body: (content as NoteEntity).body ?? '',
+								base_title: (content as NoteEntity).title ?? '',
+								base_conflict_note_id: '',
+							} : null;
+
+							// eslint-disable-next-line @typescript-eslint/no-explicit-any -- BaseItem.save options bag with route-specific keys (isNew, oldItem) added below
 							const options: any = {
 								autoTimestamp: false,
-								nextQueries: BaseItem.updateSyncTimeQueries(syncTargetId, content, time.unixMs()),
+								nextQueries: BaseItem.updateSyncTimeQueries(syncTargetId, content, BaseItem.remoteItemSyncTime(content.updated_time), baseVersion, remote.updated_time),
 								changeSource: ItemChange.SOURCE_SYNC,
 							};
-							if (action == 'createLocal') options.isNew = true;
-							if (action == 'updateLocal') options.oldItem = local;
+							if (action === SyncAction.CreateLocal) options.isNew = true;
+							if (action === SyncAction.UpdateLocal) options.oldItem = local;
 
-							const creatingOrUpdatingResource = content.type_ == BaseModel.TYPE_RESOURCE && (action == 'createLocal' || action == 'updateLocal');
+							const creatingOrUpdatingResource = content.type_ === BaseModel.TYPE_RESOURCE && (action === SyncAction.CreateLocal || action === SyncAction.UpdateLocal);
 
 							if (creatingOrUpdatingResource) {
 								if (content.size >= this.maxResourceSize()) {
@@ -1000,7 +1371,40 @@ export default class Synchronizer {
 									await MasterKey.save(content);
 								}
 							} else {
-								await ItemClass.save(content, options);
+								// An older client drops is_locked when it edits a shared locked note. Its change is discarded and the
+								// local version is pushed back, ahead of the remote time. is_locked and share_id are outside the E2EE payload.
+								if (content.type_ === BaseModel.TYPE_NOTE && content.share_id && content.is_locked === undefined && local?.is_locked) {
+									const nextQueries = BaseItem.updateSyncTimeQueries(syncTargetId, local, BaseItem.remoteItemSyncTime(content.updated_time), null, remote.updated_time);
+									await ItemClass.save({ id: local.id, updated_time: content.updated_time + 1 }, { autoTimestamp: false, changeSource: ItemChange.SOURCE_SYNC, nextQueries });
+									continue;
+								}
+
+								const saved = await ItemClass.save(content, options);
+
+								// Ensure that the item can be found if another create/update event is received for the same item:
+								if (!local) {
+									locals.push(saved);
+								}
+
+								// Dispatched before the revision cleanup below: the reload marker is what
+								// makes queued editor saves stale, so it must advance before any await here.
+								if (action === SyncAction.UpdateLocal && content.type_ === BaseModel.TYPE_NOTE && content.id) {
+									// Force the viewer / editor to reload on mobile, if a note is updated and it is currently open
+									this.dispatch({
+										type: 'EDITOR_NOTE_NEEDS_RELOAD',
+										noteId: content.id,
+									});
+								}
+
+								if (isNoteLockEnabled() && content.type_ === BaseModel.TYPE_NOTE && NoteLockNote.isLocking(content, local)) {
+									// A note that was locked on another device may still have plaintext
+									// revisions locally, so clear them when the lock state arrives through sync.
+									try {
+										await RevisionService.instance().deleteUnencryptedHistoryForNote(content.id, { sourceDescription: 'Synchronizer: note lock' });
+									} catch (error) {
+										logger.warn(`Could not delete unencrypted revisions for locked note ${content.id}`, error);
+									}
+								}
 							}
 
 							if (creatingOrUpdatingResource) this.dispatch({ type: 'SYNC_CREATED_OR_UPDATED_RESOURCE', id: content.id });
@@ -1015,14 +1419,21 @@ export default class Synchronizer {
 							// }
 
 							if (content.encryption_applied) this.dispatch({ type: 'SYNC_GOT_ENCRYPTED_ITEM' });
-						} else if (action == 'deleteLocal') {
-							if (local.type_ == BaseModel.TYPE_FOLDER) {
-								localFoldersToDelete.push(local);
+						} else if (action === SyncAction.DeleteLocal) {
+							if (local.type_ === BaseModel.TYPE_FOLDER) {
+								localFoldersToDelete.add(local.id);
 								continue;
 							}
 
 							const ItemClass = BaseItem.itemClass(local.type_);
-							await ItemClass.delete(local.id, { trackDeleted: false, changeSource: ItemChange.SOURCE_SYNC });
+							await ItemClass.delete(
+								local.id,
+								{
+									trackDeleted: false,
+									changeSource: ItemChange.SOURCE_SYNC,
+									sourceDescription: 'sync: deleteLocal',
+								},
+							);
 						}
 					}
 
@@ -1033,7 +1444,7 @@ export default class Synchronizer {
 					// the update will simply be skipped.
 					if (!hasCancelled) {
 						if (options.saveContextHandler) {
-							const deltaToSave = Object.assign({}, listResult.context);
+							const deltaToSave = { ...listResult.context };
 							// Remove these two variables because they can be large and can be rebuilt
 							// the next time the sync is started.
 							delete deltaToSave.statsCache;
@@ -1060,14 +1471,21 @@ export default class Synchronizer {
 				// ------------------------------------------------------------------------
 
 				if (!this.cancelling()) {
-					for (let i = 0; i < localFoldersToDelete.length; i++) {
-						const item = localFoldersToDelete[i];
-						const noteIds = await Folder.noteIds(item.id);
+					for (const folderId of localFoldersToDelete) {
+						const noteIds = await Folder.noteIds(folderId);
 						if (noteIds.length) {
+							logger.warn('Conflict: Folder to be deleted', folderId, 'still contains notes', noteIds);
 							// CONFLICT
-							await Folder.markNotesAsConflict(item.id);
+							await Folder.markNotesAsConflict(folderId);
 						}
-						await Folder.delete(item.id, { deleteChildren: false, changeSource: ItemChange.SOURCE_SYNC, trackDeleted: false });
+
+						const deletionOptions: DeleteOptions = {
+							deleteChildren: false,
+							trackDeleted: false,
+							changeSource: ItemChange.SOURCE_SYNC,
+							sourceDescription: 'Sync',
+						};
+						await Folder.delete(folderId, deletionOptions);
 					}
 				}
 
@@ -1076,6 +1494,16 @@ export default class Synchronizer {
 				}
 			} // DELTA STEP
 		} catch (error) {
+			hasCaughtError = true;
+
+			if (error.code === ErrorCode.MustUpgradeApp) {
+				this.dispatch({
+					type: 'MUST_UPGRADE_APP',
+					message: error.message,
+					appMinVersion: error.details,
+				});
+			}
+
 			if (throwOnError) {
 				errorToThrow = error;
 			} else if (error && ['cannotEncryptEncrypted', 'noActiveMasterKey', 'processingPathTwice', 'failSafe', 'lockError', 'outdatedSyncTarget'].indexOf(error.code) >= 0) {
@@ -1085,23 +1513,48 @@ export default class Synchronizer {
 				logger.info(error.message);
 
 				if (error.code === 'failSafe' || error.code === 'lockError') {
-					// Get the message to display on UI, but not in testing to avoid poluting stdout
+					// Get the message to display on UI, but not in testing to avoid polluting stdout
 					if (!shim.isTestingEnv()) this.progressReport_.errors.push(error.message);
 					this.logLastRequests();
 				}
 			} else if (error.code === 'unknownItemType') {
 				this.progressReport_.errors.push(_('Unknown item type downloaded - please upgrade Joplin to the latest version'));
 				logger.error(error);
+			} else if (error.code === 'changedDuringSync') {
+				// We want to re-trigger the sync in this scenario
+				hasCaughtError = false;
+				logger.info(error.message);
 			} else {
 				logger.error(error);
 				if (error.details) logger.error('Details:', error.details);
 
-				// Don't save to the report errors that are due to things like temporary network errors or timeout.
-				if (!shim.fetchRequestCanBeRetried(error)) {
+				const isLocalWebDavServer = Setting.value('sync.target') === SyncTargetRegistry.nameToId('webdav') && isLocalServer(Setting.value('sync.6.path'));
+
+				// Don't save to the report errors that are due to things like temporary network errors or timeout, except if using a local WebDAV server, in which
+				// case timeout errors can occur when the server is actually down. Those type of errors happen consistently when a local server is down when using
+				// the Android app in particular, but they can also happen on the desktop app in some circumstances. The usage of a local WebDAV server is most useful
+				// on Android, as it can be used as an alternative to file system sync, in order to work around performance issues related to SAF
+				if (!shim.fetchRequestCanBeRetried(error) || isLocalWebDavServer) {
 					this.progressReport_.errors.push(error);
 					this.logLastRequests();
 				}
 			}
+		}
+
+		// The user doesn't have to confirm again after a network error. A confirmation made meanwhile is newer, so it's kept.
+		for (const [id, updatedTime] of unusedPlaintextUploadConfirmations) {
+			if (!this.pendingPlaintextUploadConfirmations_.has(id)) this.pendingPlaintextUploadConfirmations_.set(id, updatedTime);
+		}
+
+		try {
+			// Update published/unpublished status after the main sync to avoid conflicts.
+			// See https://github.com/laurent22/joplin/issues/16167.
+			if (!hasCaughtError && !this.cancelling()) {
+				await Note.updatePublishedNotes(this.shareService_ ? this.shareService_.shares : []);
+			}
+		} catch (error) {
+			logger.error('Failed to save note publication status', error);
+			this.progressReport_.errors.push(error);
 		}
 
 		if (syncLock) {
@@ -1111,19 +1564,12 @@ export default class Synchronizer {
 
 		this.syncTargetIsLocked_ = false;
 
+		let cancelledBeforeClearedState = false;
+
 		if (this.cancelling()) {
 			logger.info('Synchronisation was cancelled.');
 			this.cancelling_ = false;
-		}
-
-		// After syncing, we run the share service maintenance, which is going
-		// to fetch share invitations, if any.
-		if (this.shareService_) {
-			try {
-				await this.shareService_.maintenance();
-			} catch (error) {
-				logger.error('Could not run share service maintenance:', error);
-			}
+			cancelledBeforeClearedState = true;
 		}
 
 		this.progressReport_.completedTime = time.unixMs();
@@ -1132,18 +1578,40 @@ export default class Synchronizer {
 
 		await this.logSyncSummary(this.progressReport_);
 
-		eventManager.emit('syncComplete', {
-			withErrors: Synchronizer.reportHasErrors(this.progressReport_),
+		const hasErrors = Synchronizer.reportHasErrors(this.progressReport_);
+
+		eventManager.emit(EventName.SyncComplete, {
+			withErrors: hasErrors,
 		});
 
+		await checkDisabledSyncItemsNotification(action => this.dispatch(action));
+
 		this.onProgress_ = function() {};
-		this.progressReport_ = {};
+		this.progressReport_ = { errors: [] };
 
 		this.dispatch({ type: 'SYNC_COMPLETED', isFullSync: this.isFullSync(syncSteps) });
 
 		this.state_ = 'idle';
 
 		if (errorToThrow) throw errorToThrow;
+		let hasOutgoingChanges = false;
+
+		// If there are any un-synced outgoing changes made up to the point just before the sync completes, then trigger the sync again to reduce the likelihood
+		// that the user will close or minimise the app when there are un-synced changes, because the sync is reported as completed.
+		// IMPORTANT: This must be the very last step in the sync, to avoid any window to allow an un-synced change to get missed
+		if (!hasErrors && !hasCaughtError && !cancelledBeforeClearedState && !this.cancelling()) {
+			const result = await BaseItem.itemsThatNeedSync(syncTargetId, 100, () => this.cancelling());
+
+			if (result.items.length > 0) {
+				logger.info('There are more outgoing changes to sync, schedule the sync again');
+				// Tests drive syncs explicitly - a scheduled sync would run later, in another test, via the
+				// registry's own synchroniser, which isn't set up in tests.
+				if (!shim.isTestingEnv()) void reg.scheduleSync(reg.syncAsYouTypeInterval(), { syncSteps }, true);
+				hasOutgoingChanges = true;
+			}
+		}
+
+		if (!hasOutgoingChanges) this.dispatch({ type: 'SYNC_PENDING_UPDATE', value: false });
 
 		return outputContext;
 	}

@@ -2,27 +2,20 @@ import * as React from 'react';
 import Button from '../../gui/Button/Button';
 import { _ } from '@joplin/lib/locale';
 import { ButtonSpec } from '@joplin/lib/services/plugins/api/types';
-const styled = require('styled-components').default;
+import styled from 'styled-components';
 const { space } = require('styled-system');
 
 interface Props {
 	buttons: ButtonSpec[];
 }
 
-const StyledRoot = styled.div`
-	display: flex;
-	width: 100%;
-	box-sizing: border-box;
-	justify-content: flex-end;
-	padding-top: ${(props: any) => props.theme.mainPadding}px;
-`;
 
 const StyledButton = styled(Button)`${space}`;
 
 function buttonTitle(b: ButtonSpec) {
 	if (b.title) return b.title;
 
-	const defaultTitles: any = {
+	const defaultTitles: Record<string, string> = {
 		'ok': _('OK'),
 		'cancel': _('Cancel'),
 		'yes': _('Yes'),
@@ -45,8 +38,8 @@ export default function UserWebviewDialogButtonBar(props: Props) {
 	}
 
 	return (
-		<StyledRoot>
+		<div className='user-dialog-button-bar'>
 			{renderButtons()}
-		</StyledRoot>
+		</div>
 	);
 }

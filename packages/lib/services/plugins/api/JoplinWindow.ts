@@ -1,19 +1,15 @@
-import Plugin from '../Plugin';
-import * as fs from 'fs-extra';
+/* eslint-disable multiline-comment-style */
 
-export interface Implementation {
-	injectCustomStyles(elementId: string, cssFilePath: string): Promise<void>;
-}
+import shim from '../../../shim';
+import Plugin from '../Plugin';
+
+type DispatchStore = { dispatch: (action: { type: string; [k: string]: unknown })=> void };
 
 export default class JoplinWindow {
 
-	private plugin_: Plugin;
-	private store_: any;
-	private implementation_: Implementation;
+	private store_: DispatchStore;
 
-	public constructor(implementation: Implementation, plugin: Plugin, store: any) {
-		this.implementation_ = implementation;
-		this.plugin_ = plugin;
+	public constructor(_plugin: Plugin, store: DispatchStore) {
 		this.store_ = store;
 	}
 
@@ -22,9 +18,14 @@ export default class JoplinWindow {
 	 * for the note viewer. It is the same as the "Custom stylesheet for
 	 * Joplin-wide app styles" setting. See the [Load CSS Demo](https://github.com/laurent22/joplin/tree/dev/packages/app-cli/tests/support/plugins/load_css)
 	 * for an example.
+	 *
+	 * <span class="platform-desktop">desktop</span>
 	 */
 	public async loadChromeCssFile(filePath: string) {
-		await this.implementation_.injectCustomStyles(`pluginStyles_${this.plugin_.id}`, filePath);
+		this.store_.dispatch({
+			type: 'CUSTOM_CHROME_CSS_ADD',
+			filePath,
+		});
 	}
 
 	/**
@@ -32,12 +33,14 @@ export default class JoplinWindow {
 	 * exported or printed note. It is the same as the "Custom stylesheet for
 	 * rendered Markdown" setting. See the [Load CSS Demo](https://github.com/laurent22/joplin/tree/dev/packages/app-cli/tests/support/plugins/load_css)
 	 * for an example.
+	 *
+	 * <span class="platform-desktop">desktop</span>
 	 */
 	public async loadNoteCssFile(filePath: string) {
-		const cssString = await fs.readFile(filePath, 'utf8');
+		const cssString = await shim.fsDriver().readFile(filePath, 'utf8');
 
 		this.store_.dispatch({
-			type: 'CUSTOM_CSS_APPEND',
+			type: 'CUSTOM_VIEWER_CSS_APPEND',
 			css: cssString,
 		});
 	}

@@ -90,9 +90,16 @@ webviewLib.initialize = function(options) {
 	webviewLib.options_ = options;
 };
 
-document.addEventListener('click', function(event) {
+document.addEventListener('click', (event) => {
 	const anchor = webviewLib.getParentAnchorElement(event.target);
 	if (!anchor) return;
+
+	// If contained within a content-editable region, don't follow the link.
+	// Usually, the user wants to move the cursor into the link on click.
+	if (anchor.closest('div[contenteditable]')) {
+		event.preventDefault();
+		return;
+	}
 
 	// Prevent URLs added via <a> tags from being opened within the application itself
 	// otherwise it would open the whole website within the WebView.
@@ -104,6 +111,8 @@ document.addEventListener('click', function(event) {
 		if (webviewLib.handleInternalLink(event, anchor)) return;
 		event.preventDefault();
 		if (anchor.getAttribute('href')) webviewLib.options_.postMessage(anchor.getAttribute('href'));
+		// Depending on the chart type, the generated SVG contains an anchor element with xlink:href attribute.
+		if (anchor.getAttribute('xlink:href')) webviewLib.options_.postMessage(anchor.getAttribute('xlink:href'));
 		return;
 	}
 

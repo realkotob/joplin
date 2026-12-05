@@ -1,15 +1,77 @@
-import { ChangeType, Share, ShareType, ShareUser, ShareUserStatus } from '../../services/database/types';
-import { beforeAllDb, afterAllTests, beforeEachDb, createUserAndSession, models, createNote, createFolder, updateItem, createItemTree, makeNoteSerializedBody, updateNote, expectHttpError, createResource } from '../../utils/testing/testUtils';
-import { postApi, patchApi, getApi, deleteApi } from '../../utils/testing/apiUtils';
-import { PaginatedDeltaChanges } from '../../models/ChangeModel';
+import { ChangeType, Session, Share, ShareType, ShareUser, ShareUserStatus } from '../../services/database/types';
+import { beforeAllDb, afterAllTests, beforeEachDb, createUserAndSession, models, createNote, createFolder, updateItem, createItemTree, updateNote, expectHttpError, createResource, expectNotThrow, updateFolder, db, createItem } from '../../utils/testing/testUtils';
+import { postApi, patchApi, getApi, deleteApi, putApi } from '../../utils/testing/apiUtils';
+import { PaginatedDeltaChanges } from '../../models/ChangeModel/ChangeModel';
 import { inviteUserToShare, shareFolderWithUser } from '../../utils/testing/shareApiUtils';
 import { msleep } from '../../utils/time';
-import { ErrorForbidden } from '../../utils/errors';
+import { ErrorCode, ErrorConflict, ErrorForbidden, ErrorNotFound } from '../../utils/errors';
 import { resourceBlobPath, serializeJoplinItem, unserializeJoplinItem } from '../../utils/joplinUtils';
 import { PaginatedItems } from '../../models/ItemModel';
-import { NoteEntity } from '@joplin/lib/services/database/types';
+import { FolderEntity, NoteEntity } from '@joplin/lib/services/database/types';
+import { makeNoteSerializedBody } from '../../utils/testing/serializedItems';
 
-describe('shares.folder', function() {
+const createSingleFolderShare = async (session1: Session, session2: Session) => {
+	const folderItem = await createFolder(session1.id, { title: 'created by sharer' });
+
+	// ----------------------------------------------------------------
+	// Create the file share object
+	// ----------------------------------------------------------------
+	const share = await postApi<Share>(session1.id, 'shares', {
+		type: ShareType.Folder,
+		folder_id: folderItem.jop_id,
+	});
+
+	// ----------------------------------------------------------------
+	// Once the share object has been created, the client can add folders
+	// and notes to it. This is done by setting the share_id property,
+	// which we simulate here.
+	// ----------------------------------------------------------------
+	await models().item().saveForUser(session1.user_id, {
+		id: folderItem.id,
+		jop_parent_id: '',
+		jop_share_id: share.id,
+	});
+
+	// ----------------------------------------------------------------
+	// Send the share to a user
+	// ----------------------------------------------------------------
+	const user2 = await models().user().load(session2.user_id);
+	let shareUser = await postApi(session1.id, `shares/${share.id}/users`, {
+		email: user2.email,
+	}) as ShareUser;
+
+	shareUser = await models().shareUser().load(shareUser.id);
+	expect(shareUser.share_id).toBe(share.id);
+	expect(shareUser.user_id).toBe(user2.id);
+	expect(shareUser.status).toBe(ShareUserStatus.Waiting);
+
+	// ----------------------------------------------------------------
+	// On the sharee side, accept the share
+	// ----------------------------------------------------------------
+	await patchApi<ShareUser>(session2.id, `share_users/${shareUser.id}`, { status: ShareUserStatus.Accepted });
+
+	{
+		shareUser = await models().shareUser().load(shareUser.id);
+		expect(shareUser.status).toBe(ShareUserStatus.Accepted);
+	}
+
+	await models().share().updateSharedItems3();
+
+	// ----------------------------------------------------------------
+	// On the sharee side, check that the file is present
+	// and with the right content.
+	// ----------------------------------------------------------------
+	const results = await getApi<PaginatedItems>(session2.id, 'items/root/children');
+	expect(results.items.length).toBe(1);
+	expect(results.items[0].name).toBe(folderItem.name);
+
+	const itemContent = await getApi<Buffer>(session2.id, `items/root:/${folderItem.name}:/content`);
+	expect(itemContent.toString().includes('created by sharer')).toBe(true);
+
+	return { folderItem, itemContent, share };
+};
+
+describe('shares.folder', () => {
 
 	beforeAll(async () => {
 		await beforeAllDb('shares.folder');
@@ -23,63 +85,16 @@ describe('shares.folder', function() {
 		await beforeEachDb();
 	});
 
-	test('should share a folder with another user', async function() {
-		const { user: user1, session: session1 } = await createUserAndSession(1);
-		const { user: user2, session: session2 } = await createUserAndSession(2);
-		const folderItem = await createFolder(session1.id, { title: 'created by sharer' });
+	test('should share a folder with another user', async () => {
+		const { session: session1 } = await createUserAndSession(1);
+		const { session: session2 } = await createUserAndSession(2);
+		await createSingleFolderShare(session1, session2);
+	});
 
-		// ----------------------------------------------------------------
-		// Create the file share object
-		// ----------------------------------------------------------------
-		const share = await postApi<Share>(session1.id, 'shares', {
-			type: ShareType.Folder,
-			folder_id: folderItem.jop_id,
-		});
-
-		// ----------------------------------------------------------------
-		// Once the share object has been created, the client can add folders
-		// and notes to it. This is done by setting the share_id property,
-		// which we simulate here.
-		// ----------------------------------------------------------------
-		await models().item().saveForUser(user1.id, {
-			id: folderItem.id,
-			jop_share_id: share.id,
-		});
-
-		// ----------------------------------------------------------------
-		// Send the share to a user
-		// ----------------------------------------------------------------
-		let shareUser = await postApi(session1.id, `shares/${share.id}/users`, {
-			email: user2.email,
-		}) as ShareUser;
-
-		shareUser = await models().shareUser().load(shareUser.id);
-		expect(shareUser.share_id).toBe(share.id);
-		expect(shareUser.user_id).toBe(user2.id);
-		expect(shareUser.status).toBe(ShareUserStatus.Waiting);
-
-		// ----------------------------------------------------------------
-		// On the sharee side, accept the share
-		// ----------------------------------------------------------------
-		await patchApi<ShareUser>(session2.id, `share_users/${shareUser.id}`, { status: ShareUserStatus.Accepted });
-
-		{
-			shareUser = await models().shareUser().load(shareUser.id);
-			expect(shareUser.status).toBe(ShareUserStatus.Accepted);
-		}
-
-		await models().share().updateSharedItems3();
-
-		// ----------------------------------------------------------------
-		// On the sharee side, check that the file is present
-		// and with the right content.
-		// ----------------------------------------------------------------
-		const results = await getApi<PaginatedItems>(session2.id, 'items/root/children');
-		expect(results.items.length).toBe(1);
-		expect(results.items[0].name).toBe(folderItem.name);
-
-		const itemContent = await getApi<Buffer>(session2.id, `items/root:/${folderItem.name}:/content`);
-		expect(itemContent.toString().includes('created by sharer')).toBe(true);
+	test('sharer should see change if item is changed by sharee', async () => {
+		const { session: session1 } = await createUserAndSession(1);
+		const { session: session2 } = await createUserAndSession(2);
+		const { folderItem, itemContent } = await createSingleFolderShare(session1, session2);
 
 		// ----------------------------------------------------------------
 		// If file is changed by sharee, sharer should see the change too
@@ -97,7 +112,31 @@ describe('shares.folder', function() {
 		}
 	});
 
-	test('should share a folder and all its children', async function() {
+	test('should not delete an item on unshare', async () => {
+		const { session: session1 } = await createUserAndSession(1);
+		const { session: session2 } = await createUserAndSession(2);
+		const { folderItem, share } = await createSingleFolderShare(session1, session2);
+
+		await models().item().saveForUser(session2.user_id, {
+			id: folderItem.id,
+			jop_parent_id: 'changed',
+			jop_share_id: share.id,
+		});
+
+		await models().item().saveForUser(session1.user_id, {
+			id: folderItem.id,
+			jop_parent_id: 'changed',
+			jop_share_id: '',
+		});
+
+		await models().share().updateSharedItems3();
+
+		const user1HasAccess = !!await models().userItem().byUserAndItemId(session1.user_id, folderItem.id);
+		const user2HasAccess = !!await models().userItem().byUserAndItemId(session2.user_id, folderItem.id);
+		expect({ user1HasAccess, user2HasAccess }).toEqual({ user1HasAccess: true, user2HasAccess: false });
+	});
+
+	test('should share a folder and all its children', async () => {
 		const { session: session1 } = await createUserAndSession(1);
 		const { session: session2 } = await createUserAndSession(2);
 
@@ -152,7 +191,7 @@ describe('shares.folder', function() {
 		expect(children2.items.map(i => i.name).sort().join(',')).toBe(expectedNames.sort().join(','));
 	});
 
-	test('should received shared items only once invitation accepted', async function() {
+	test('should received shared items only once invitation accepted', async () => {
 		const { session: session1 } = await createUserAndSession(1);
 		const { session: session2 } = await createUserAndSession(2);
 
@@ -185,8 +224,33 @@ describe('shares.folder', function() {
 		}
 	});
 
-	test('should share when a note is added to a shared folder', async function() {
+	test('should not allow a pending recipient to write items into the share', async () => {
 		const { session: session1 } = await createUserAndSession(1);
+		const { session: session2 } = await createUserAndSession(2);
+
+		const { shareUser, share } = await shareFolderWithUser(session1.id, session2.id, '000000000000000000000000000000F1', [
+			{
+				id: '000000000000000000000000000000F1',
+				children: [],
+			},
+		], false);
+		expect(shareUser.status).toBe(ShareUserStatus.Waiting);
+
+		await expectHttpError(async () => createNote(session2.id, {
+			id: '00000000000000000000000000000009',
+			parent_id: '000000000000000000000000000000F1',
+			share_id: share.id,
+			title: 'pending recipient injected note',
+			body: 'pending recipient write was propagated',
+		}), ErrorForbidden.httpCode);
+
+		await models().share().updateSharedItems3();
+
+		await expectHttpError(async () => getApi<Buffer>(session1.id, 'items/root:/00000000000000000000000000000009.md:/content'), ErrorNotFound.httpCode);
+	});
+
+	test('should share when a note is added to a shared folder', async () => {
+		const { user: user1, session: session1 } = await createUserAndSession(1);
 		const { user: user2, session: session2 } = await createUserAndSession(2);
 
 		const { share } = await shareFolderWithUser(session1.id, session2.id, '000000000000000000000000000000F2', [
@@ -208,12 +272,174 @@ describe('shares.folder', function() {
 
 		await models().share().updateSharedItems3();
 
-		const newChildren = await models().item().children(user2.id);
-		expect(newChildren.items.length).toBe(3);
-		expect(!!newChildren.items.find(i => i.name === '00000000000000000000000000000002.md')).toBe(true);
+		{
+			const newChildren = await models().item().children(user2.id);
+			expect(newChildren.items.length).toBe(3);
+			expect(!!newChildren.items.find(i => i.name === '00000000000000000000000000000002.md')).toBe(true);
+		}
+
+		await createNote(session2.id, {
+			id: '00000000000000000000000000000003',
+			parent_id: '000000000000000000000000000000F2',
+			share_id: share.id,
+		});
+
+		await models().share().updateSharedItems3();
+
+		{
+			const newChildren = await models().item().children(user1.id);
+			expect(newChildren.items.length).toBe(4);
+			expect(!!newChildren.items.find(i => i.name === '00000000000000000000000000000003.md')).toBe(true);
+		}
 	});
 
-	test('should update share status when note parent changes', async function() {
+	test('should allow recipient to modify the root folder title', async () => {
+		const { session: session1 } = await createUserAndSession(1);
+		const { session: session2 } = await createUserAndSession(2);
+
+		const { item: rootFolderItem, share } = await shareFolderWithUser(session1.id, session2.id, '000000000000000000000000000000F2', [
+			{
+				id: '000000000000000000000000000000F2',
+				children: [
+					{
+						id: '00000000000000000000000000000001',
+					},
+				],
+			},
+		]);
+
+		await updateFolder(session2.id, {
+			id: '000000000000000000000000000000F2',
+			title: 'update from session 2',
+			share_id: share.id,
+		});
+
+		const rootFolder = await models().item().loadAsJoplinItem<FolderEntity>(rootFolderItem.id);
+		expect(rootFolder.title).toBe('update from session 2');
+	});
+
+	test('should only let the share owner move the root folder into another folder', async () => {
+		const { session: session1 } = await createUserAndSession(1);
+		const { session: session2 } = await createUserAndSession(2);
+
+		const { share, item: rootFolderItem } = await shareFolderWithUser(session1.id, session2.id, '000000000000000000000000000000F1', [
+			{
+				id: '000000000000000000000000000000F1',
+				children: [],
+			},
+		]);
+
+		await createFolder(session2.id, { id: '000000000000000000000000000000F2', title: 'Recipient folder' });
+		const rootFolder = await models().item().loadAsJoplinItem<FolderEntity>(rootFolderItem.id);
+
+		// Moving it would make the owner's client unshare it
+		await expectHttpError(async () => updateFolder(session2.id, { ...rootFolder, parent_id: '000000000000000000000000000000F2', share_id: share.id }), ErrorForbidden.httpCode, ErrorCode.IsReadOnly);
+		expect((await models().item().loadAsJoplinItem<FolderEntity>(rootFolderItem.id)).parent_id).toBe('');
+	});
+
+	test('should not let a recipient take ownership of the root folder by uploading it without a share_id', async () => {
+		const { user: user1, session: session1 } = await createUserAndSession(1);
+		const { session: session2 } = await createUserAndSession(2);
+
+		const { share, item: rootFolderItem } = await shareFolderWithUser(session1.id, session2.id, '000000000000000000000000000000F1', [
+			{
+				id: '000000000000000000000000000000F1',
+				children: [],
+			},
+		]);
+
+		// Simulates a recipient client that already had its own unshared copy of the folder, with the same ID, from a
+		// previous sync target
+		await expectHttpError(async () => updateFolder(session2.id, {
+			id: '000000000000000000000000000000F1',
+			title: 'stale copy from recipient',
+			share_id: '',
+		}), ErrorForbidden.httpCode, ErrorCode.IsReadOnly);
+
+		await models().share().updateSharedItems3();
+
+		const rootFolder = await models().item().load(rootFolderItem.id);
+		expect(rootFolder.owner_id).toBe(user1.id);
+		expect(rootFolder.jop_share_id).toBe(share.id);
+		expect(await models().userItem().byUserAndItemId(user1.id, rootFolderItem.id)).toBeTruthy();
+	});
+
+	test.each([
+		['its root folder', '000000000000000000000000000000F1'],
+		['one of its notes', '00000000000000000000000000000001'],
+	])('should not accept a share if %s has the same name as one of the recipient items', async (_case, collidingId) => {
+		const { user: user1, session: session1 } = await createUserAndSession(1);
+		const { session: session2 } = await createUserAndSession(2);
+
+		if (collidingId.endsWith('F1')) {
+			await createFolder(session1.id, { id: collidingId, title: 'private folder' });
+		} else {
+			await createNote(session1.id, { id: collidingId, parent_id: '000000000000000000000000000000F2' });
+		}
+
+		const { shareUser } = await shareFolderWithUser(session2.id, session1.id, '000000000000000000000000000000F1', [
+			{
+				id: '000000000000000000000000000000F1',
+				children: [{ id: '00000000000000000000000000000001' }],
+			},
+		], false);
+
+		await expectHttpError(async () => patchApi(session1.id, `share_users/${shareUser.id}`, { status: ShareUserStatus.Accepted }), ErrorConflict.httpCode);
+
+		const items = await models().item().loadByNames(user1.id, ['000000000000000000000000000000F1.md', '00000000000000000000000000000001.md']);
+		expect(items.map(i => i.id)).toEqual([(await models().item().loadByName(user1.id, `${collidingId}.md`)).id]);
+		expect(items[0].owner_id).toBe(user1.id);
+	});
+
+	test.each([
+		{
+			name: '00000000000000000000000000000001.md',
+			recipientContent: makeNoteSerializedBody({ id: '00000000000000000000000000000001', parent_id: '000000000000000000000000000000F2' }),
+			upload: (sessionId: string, shareId: string) => createNote(sessionId, { id: '00000000000000000000000000000001', parent_id: '000000000000000000000000000000F1', share_id: shareId }),
+		},
+		{
+			name: '.resource/000000000000000000000000000000E1',
+			recipientContent: 'private attachment',
+			upload: (sessionId: string, shareId: string) => putApi(sessionId, 'items/root:/.resource/000000000000000000000000000000E1:/content', {}, { query: { share_id: shareId } }),
+		},
+	])('should not add a shared item with the same name as one of the recipient items: $name', async ({ name, recipientContent, upload }) => {
+		const { user: user1, session: session1 } = await createUserAndSession(1);
+		const { session: session2 } = await createUserAndSession(2);
+
+		const { share } = await shareFolderWithUser(session2.id, session1.id, '000000000000000000000000000000F1', [
+			{
+				id: '000000000000000000000000000000F1',
+				children: [],
+			},
+		]);
+
+		await createItem(session1.id, `root:/${name}:`, recipientContent);
+		await upload(session2.id, share.id);
+		await models().share().updateSharedItems3();
+
+		const items = await models().item().loadByNames(user1.id, [name]);
+		expect(items.length).toBe(1);
+		expect(items[0].owner_id).toBe(user1.id);
+	});
+
+	test('should not accept or list an invitation from a disabled account', async () => {
+		const { user: user1, session: session1 } = await createUserAndSession(1);
+		const { session: session2 } = await createUserAndSession(2);
+
+		const { shareUser } = await shareFolderWithUser(session1.id, session2.id, '000000000000000000000000000000F1', [
+			{
+				id: '000000000000000000000000000000F1',
+				children: [{ id: '00000000000000000000000000000001' }],
+			},
+		], false);
+
+		await models().user().save({ id: user1.id, enabled: 0 });
+
+		await expectHttpError(async () => patchApi(session2.id, `share_users/${shareUser.id}`, { status: ShareUserStatus.Accepted }), ErrorForbidden.httpCode);
+		expect((await getApi<PaginatedItems>(session2.id, 'share_users')).items.length).toBe(0);
+	});
+
+	test('should update share status when note parent changes', async () => {
 		const { user: user1, session: session1 } = await createUserAndSession(1);
 		const { user: user2, session: session2 } = await createUserAndSession(2);
 
@@ -329,7 +555,7 @@ describe('shares.folder', function() {
 		}
 	});
 
-	test('should update share status when note parent changes more than once between updates', async function() {
+	test('should update share status when note parent changes more than once between updates', async () => {
 		const { user: user1, session: session1 } = await createUserAndSession(1);
 		const { user: user2, session: session2 } = await createUserAndSession(2);
 
@@ -367,7 +593,91 @@ describe('shares.folder', function() {
 		expect(newChildren.items[0].id).toBe(folderItem1.id);
 	});
 
-	test('should unshare a deleted item', async function() {
+	test('should not throw an error if an item is associated with a share that no longer exists', async () => {
+		const { session: session1 } = await createUserAndSession(1);
+		const { session: session2 } = await createUserAndSession(2);
+
+		const { share } = await shareFolderWithUser(session1.id, session2.id, '000000000000000000000000000000F1', {
+			'000000000000000000000000000000F1': {},
+		});
+
+		await createNote(session1.id, {
+			id: '00000000000000000000000000000007',
+			share_id: share.id,
+		});
+
+		await models().share().delete(share.id);
+
+		await expectNotThrow(async () => await models().share().updateSharedItems3());
+	});
+
+	test('should not throw an error if a change is associated with an item that no longer exists', async () => {
+		const { session: session1 } = await createUserAndSession(1);
+		const { session: session2 } = await createUserAndSession(2);
+
+		const { share: share1 } = await shareFolderWithUser(session1.id, session2.id, '000000000000000000000000000000F1', {
+			'000000000000000000000000000000F1': {},
+		});
+
+		const { share: share2 } = await shareFolderWithUser(session1.id, session2.id, '000000000000000000000000000000F2', {
+			'000000000000000000000000000000F2': {},
+		});
+
+		const item1 = await createNote(session1.id, {
+			id: '00000000000000000000000000000007',
+			share_id: share1.id,
+		});
+
+		await createNote(session1.id, {
+			id: '00000000000000000000000000000008',
+			share_id: share2.id,
+		});
+
+		await models().item().delete(item1.id);
+
+		await models().share().updateSharedItems3();
+
+		await expectNotThrow(async () => await models().share().updateSharedItems3());
+	});
+
+	test('should not throw an error if a user no longer has a user item, and the target share changes', async () => {
+		const { user: user1, session: session1 } = await createUserAndSession(1);
+		const { user: user2, session: session2 } = await createUserAndSession(2);
+
+		await shareFolderWithUser(session1.id, session2.id, '000000000000000000000000000000F1', [
+			{
+				id: '000000000000000000000000000000F1',
+				children: [
+					{
+						id: '00000000000000000000000000000001',
+					},
+				],
+			},
+		]);
+
+		const { share: share2 } = await shareFolderWithUser(session1.id, session2.id, '000000000000000000000000000000F5', [
+			{
+				id: '000000000000000000000000000000F5',
+				children: [],
+			},
+		]);
+
+		const noteItem = await models().item().loadByJopId(user1.id, '00000000000000000000000000000001');
+
+		// Note is moved from a shared folder to a different shared folder
+
+		await models().item().saveForUser(user1.id, {
+			id: noteItem.id,
+			jop_parent_id: '000000000000000000000000000000F5',
+			jop_share_id: share2.id,
+		});
+
+		await models().userItem().deleteByUserItem(user2.id, noteItem.id, { recordChanges: false });
+
+		await expectNotThrow(async () => await models().share().updateSharedItems3());
+	});
+
+	test('should unshare a deleted item', async () => {
 		const { user: user1, session: session1 } = await createUserAndSession(1);
 		const { user: user2, session: session2 } = await createUserAndSession(2);
 
@@ -386,7 +696,7 @@ describe('shares.folder', function() {
 		expect((await models().item().children(user2.id)).items.length).toBe(1);
 	});
 
-	test('should unshare a deleted shared root folder', async function() {
+	test('should unshare a deleted shared root folder', async () => {
 		const { user: user1, session: session1 } = await createUserAndSession(1);
 		const { user: user2, session: session2 } = await createUserAndSession(2);
 
@@ -418,7 +728,56 @@ describe('shares.folder', function() {
 		// Test deleting the share, but not the root folder
 	});
 
-	test('should unshare when the share object is deleted', async function() {
+	test.each([
+		{
+			label: 'not delete a shared root folder when deleted by the recipient',
+			deleteFromOwner: false,
+		},
+		{
+			label: 'delete a shared root folder when deleted by the owner',
+			deleteFromOwner: true,
+		},
+	])('should $label', async ({ deleteFromOwner }) => {
+		const { user: owner, session: session1 } = await createUserAndSession(1);
+		const { user: recipient, session: session2 } = await createUserAndSession(2);
+
+		await shareFolderWithUser(session1.id, session2.id, '00000000000000000001000000000000', {
+			'00000000000000000001000000000000': { },
+		});
+
+		const folderItem = await models().item().loadByJopId(owner.id, '00000000000000000001000000000000');
+
+		const itemIdsForUser = async (userId: string) => {
+			return (await models().item().children(userId)).items.map(item => item.id);
+		};
+
+		if (deleteFromOwner) {
+			await models().item().deleteForUser(owner.id, folderItem);
+
+			// Deleting from the owner should delete the folder for both clients
+			expect(await itemIdsForUser(owner.id)).toHaveLength(0);
+			expect(await itemIdsForUser(recipient.id)).toHaveLength(0);
+
+			// Share should be removed
+			expect(await models().share().all()).toHaveLength(0);
+		} else {
+			// Delete from the recipient account
+			await models().item().deleteForUser(recipient.id, folderItem);
+
+			// Deleting from the recipient should delete the folder for just the recipient
+			expect(await itemIdsForUser(owner.id)).toContain(folderItem.id);
+			expect(await itemIdsForUser(recipient.id)).toHaveLength(0);
+
+			// The share should still exist since the owner hasn't cancelled the
+			// share.
+			expect(await models().share().all()).toHaveLength(1);
+		}
+
+		// The notebook should no longer be shared with anyone.
+		expect(await models().shareUser().all()).toHaveLength(0);
+	});
+
+	test('should unshare when the share object is deleted', async () => {
 		const { user: user1, session: session1 } = await createUserAndSession(1);
 		const { user: user2, session: session2 } = await createUserAndSession(2);
 
@@ -437,31 +796,7 @@ describe('shares.folder', function() {
 		expect((await models().item().children(user2.id)).items.length).toBe(0);
 	});
 
-	// test('should associate a user with the item after sharing', async function() {
-	// 	const { session: session1 } = await createUserAndSession(1);
-	// 	const { user: user2, session: session2 } = await createUserAndSession(2);
-
-	// 	const item = await createItem(session1.id, 'root:/test.txt:', 'testing');
-
-	// 	await shareWithUserAndAccept(session1.id, session2.id, user2, ShareType.App, item);
-
-	// 	expect((await models().userItem().all()).length).toBe(2);
-	// 	expect(!!(await models().userItem().all()).find(ui => ui.user_id === user2.id)).toBe(true);
-	// });
-
-	// test('should not share an already shared item', async function() {
-	// 	const { session: session1 } = await createUserAndSession(1);
-	// 	const { user: user2, session: session2 } = await createUserAndSession(2);
-	// 	const { user: user3, session: session3 } = await createUserAndSession(3);
-
-	// 	const item = await createItem(session1.id, 'root:/test.txt:', 'testing');
-
-	// 	await shareWithUserAndAccept(session1.id, session2.id, user2, ShareType.App, item);
-	// 	const error = await checkThrowAsync(async () => shareWithUserAndAccept(session2.id, session3.id, user3, ShareType.App, item));
-	// 	expect(error.httpCode).toBe(ErrorBadRequest.httpCode);
-	// });
-
-	test('should see delta changes for linked items', async function() {
+	test('should see delta changes for linked items', async () => {
 		const { user: user1, session: session1 } = await createUserAndSession(1);
 		const { session: session2 } = await createUserAndSession(2);
 
@@ -538,7 +873,7 @@ describe('shares.folder', function() {
 		}
 	});
 
-	test('should get delta changes - user 2 sync, user 1 share and sync, user 2 sync', async function() {
+	test('should get delta changes - user 2 sync, user 1 share and sync, user 2 sync', async () => {
 		// - User 1 sync
 		// - User 2 sync - and keep delta2
 		// - User 1 share a folder with user 2
@@ -556,8 +891,8 @@ describe('shares.folder', function() {
 			'200000000000000000000000000000F2': {},
 		});
 
-		let latestChanges2 = await models().change().delta(user2.id);
-		const cursor2 = latestChanges2.cursor;
+		let latestChange2 = await models().change().delta(user2.id);
+		const cursor2 = latestChange2.cursor;
 
 		await shareFolderWithUser(session1.id, session2.id, '000000000000000000000000000000F1', {
 			'000000000000000000000000000000F1': {
@@ -565,11 +900,11 @@ describe('shares.folder', function() {
 			},
 		});
 
-		latestChanges2 = await models().change().delta(user2.id, { cursor: cursor2 });
-		expect(latestChanges2.items.length).toBe(2);
+		latestChange2 = await models().change().delta(user2.id, { cursor: cursor2 });
+		expect(latestChange2.items.length).toBe(2);
 	});
 
-	test('should get delta changes - user 1 and 2 are in sync, user 2 adds a note to shared folder', async function() {
+	test('should get delta changes - user 1 and 2 are in sync, user 2 adds a note to shared folder', async () => {
 		const { user: user1, session: session1 } = await createUserAndSession(1);
 		const { session: session2 } = await createUserAndSession(2);
 
@@ -598,7 +933,7 @@ describe('shares.folder', function() {
 		expect(latestChanges1.items[0].item_name).toBe('00000000000000000000000000000002.md');
 	});
 
-	test('should get delta changes - user 1 and 2 are in sync, user 2 moves a note out of shared folder', async function() {
+	test('should get delta changes - user 1 and 2 are in sync, user 2 moves a note out of shared folder', async () => {
 		const { user: user1, session: session1 } = await createUserAndSession(1);
 		const { session: session2 } = await createUserAndSession(2);
 
@@ -624,7 +959,7 @@ describe('shares.folder', function() {
 		expect(latestChanges1.items[0].item_id).toBe(noteItem.id);
 	});
 
-	test('should get delta changes - user 1 and 2 are in sync, user 1 deletes invitation', async function() {
+	test('should get delta changes - user 1 and 2 are in sync, user 1 deletes invitation', async () => {
 		const { user: user1, session: session1 } = await createUserAndSession(1);
 		const { user: user2, session: session2 } = await createUserAndSession(2);
 
@@ -664,7 +999,7 @@ describe('shares.folder', function() {
 		expect((await models().userItem().byUserId(user2.id)).length).toBe(0);
 	});
 
-	test('should share an empty folder', async function() {
+	test('should share an empty folder', async () => {
 		const { session: session1 } = await createUserAndSession(1);
 		const { session: session2 } = await createUserAndSession(2);
 
@@ -676,7 +1011,7 @@ describe('shares.folder', function() {
 		]);
 	});
 
-	test('should unshare from a non-owner user who has deleted the root folder', async function() {
+	test('should unshare from a non-owner user who has deleted the root folder', async () => {
 		const { user: user1, session: session1 } = await createUserAndSession(1);
 		const { user: user2, session: session2 } = await createUserAndSession(2);
 
@@ -701,7 +1036,23 @@ describe('shares.folder', function() {
 		expect((await models().userItem().byUserId(user2.id)).length).toBe(0);
 	});
 
-	test('should unshare a folder', async function() {
+	test('should not throw an error when deleting a root folder associated with a non-existing share', async () => {
+		const { session: session1 } = await createUserAndSession(1);
+		const { session: session2 } = await createUserAndSession(2);
+
+		const { share, item } = await shareFolderWithUser(session1.id, session2.id, '000000000000000000000000000000F1', [
+			{
+				id: '000000000000000000000000000000F1',
+				children: [],
+			},
+		]);
+
+		await db().from('shares').where('id', '=', share.id).delete();
+
+		await expectNotThrow(async () => deleteApi(session2.id, `items/root:/${item.jop_id}.md:`));
+	});
+
+	test('should unshare a folder', async () => {
 		// The process to unshare a folder is as follow:
 		//
 		// - Client call DELETE /api/share/:id
@@ -741,29 +1092,7 @@ describe('shares.folder', function() {
 		expect((await models().userItem().byUserId(user2.id)).length).toBe(0);
 	});
 
-	// test('should handle incomplete sync - orphan note is moved out of shared folder', async function() {
-	// 	// - A note and its folder are moved to a shared folder.
-	// 	// - However when data is synchronised, only the note is synced (not the folder).
-	// 	// - Then later the note is synchronised.
-	// 	// In that case, we need to make sure that both folder and note are eventually shared.
-
-	// 	const { session: session1 } = await createUserAndSession(1);
-	// 	const { user: user2, session: session2 } = await createUserAndSession(2);
-
-	// 	const folderItem1 = await createFolder(session1.id, { id: '000000000000000000000000000000F1' });
-	// 	const noteItem1 = await createNote(session1.id, { id: '00000000000000000000000000000001', parent_id: '000000000000000000000000000000F2' });
-	// 	await shareWithUserAndAccept(session1.id, session2.id, user2, ShareType.JoplinRootFolder, folderItem1);
-	// 	// await models().share().updateSharedItems2();
-
-	// 	await createFolder(session1.id, { id: '000000000000000000000000000000F2', parent_id: folderItem1.jop_id });
-	// 	await models().share().updateSharedItems2(user2.id);
-
-	// 	const children = await models().item().children(user2.id);
-	// 	expect(children.items.length).toBe(3);
-	// 	expect(children.items.find(c => c.id === noteItem1.id)).toBeTruthy();
-	// });
-
-	test('should check permissions - cannot share a folder with yourself', async function() {
+	test('should check permissions - cannot share a folder with yourself', async () => {
 		const { user: user1, session: session1 } = await createUserAndSession(1);
 
 		await createItemTree(user1.id, '', { '000000000000000000000000000000F1': {} });
@@ -771,7 +1100,7 @@ describe('shares.folder', function() {
 		await expectHttpError(async () => postApi(session1.id, `shares/${share.id}/users`, { email: user1.email }), ErrorForbidden.httpCode);
 	});
 
-	test('should check permissions - cannot share a folder twice with a user', async function() {
+	test('should check permissions - cannot share a folder twice with a user', async () => {
 		const { user: user1, session: session1 } = await createUserAndSession(1);
 		const { user: user2 } = await createUserAndSession(2);
 
@@ -781,7 +1110,7 @@ describe('shares.folder', function() {
 		await expectHttpError(async () => postApi(session1.id, `shares/${share.id}/users`, { email: user2.email }), ErrorForbidden.httpCode);
 	});
 
-	test('should check permissions - cannot share a non-root folder', async function() {
+	test('should check permissions - cannot share a non-root folder', async () => {
 		const { user: user1, session: session1 } = await createUserAndSession(1);
 
 		await createItemTree(user1.id, '', {
@@ -793,7 +1122,7 @@ describe('shares.folder', function() {
 		await expectHttpError(async () => postApi<Share>(session1.id, 'shares', { folder_id: '000000000000000000000000000000F2' }), ErrorForbidden.httpCode);
 	});
 
-	test('should check permissions - cannot share if share feature not enabled', async function() {
+	test('should check permissions - cannot share if share feature not enabled', async () => {
 		const { user: user1, session: session1 } = await createUserAndSession(1);
 		const { session: session2 } = await createUserAndSession(2);
 		await models().user().save({ id: user1.id, can_share_folder: 0 });
@@ -805,14 +1134,14 @@ describe('shares.folder', function() {
 					children: [],
 				},
 			]),
-		ErrorForbidden.httpCode
+		ErrorForbidden.httpCode,
 		);
 	});
 
-	test('should check permissions - cannot share if share feature not enabled for recipient', async function() {
+	test('should check permissions - cannot share if share feature not enabled for recipient', async () => {
 		const { session: session1 } = await createUserAndSession(1);
 		const { user: user2, session: session2 } = await createUserAndSession(2);
-		await models().user().save({ id: user2.id, can_share_folder: 0 });
+		await models().user().save({ id: user2.id, can_receive_folder: 0 });
 
 		await expectHttpError(async () =>
 			shareFolderWithUser(session1.id, session2.id, '000000000000000000000000000000F1', [
@@ -821,11 +1150,11 @@ describe('shares.folder', function() {
 					children: [],
 				},
 			]),
-		ErrorForbidden.httpCode
+		ErrorForbidden.httpCode,
 		);
 	});
 
-	test('should check permissions - by default sharing by note is always possible', async function() {
+	test('should check permissions - by default sharing by note is always possible', async () => {
 		const { session: session1 } = await createUserAndSession(1);
 
 		const noteItem = await createNote(session1.id, {
@@ -841,7 +1170,7 @@ describe('shares.folder', function() {
 		expect(share).toBeTruthy();
 	});
 
-	test('should check permissions - cannot share with a disabled account', async function() {
+	test('should check permissions - cannot share with a disabled account', async () => {
 		const { session: session1 } = await createUserAndSession(1);
 		const { user: user2, session: session2 } = await createUserAndSession(2);
 		await models().user().save({
@@ -856,11 +1185,11 @@ describe('shares.folder', function() {
 					children: [],
 				},
 			]),
-		ErrorForbidden.httpCode
+		ErrorForbidden.httpCode,
 		);
 	});
 
-	test('should allow sharing, unsharing and sharing again', async function() {
+	test('should allow sharing, unsharing and sharing again', async () => {
 		// - U1 share a folder that contains a note
 		// - U2 accept
 		// - U2 syncs

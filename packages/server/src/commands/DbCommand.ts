@@ -38,7 +38,7 @@ export default class DbCommand extends BaseCommand {
 	public async run(argv: Argv): Promise<void> {
 
 
-		const commands: Record<ArgvCommand, Function> = {
+		const commands: Record<ArgvCommand, ()=> Promise<void>> = {
 			create: async () => {
 				await createDb(config().database);
 			},

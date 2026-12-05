@@ -1,59 +1,40 @@
-import MdToHtml from './MdToHtml';
+import MdToHtml, { ExtraRendererRule } from './MdToHtml';
 import HtmlToHtml from './HtmlToHtml';
 import htmlUtils from './htmlUtils';
 import { Options as NoteStyleOptions } from './noteStyle';
+import { AllHtmlEntities } from 'html-entities';
+import { FsDriver, MarkupLanguage, MarkupRenderer, MarkupToHtmlConverter, OptionsResourceModel, RenderOptions, RenderResult, RendererTheme } from './types';
+import defaultResourceModel from './defaultResourceModel';
+import type * as MarkdownItType from 'markdown-it';
 const MarkdownIt = require('markdown-it');
 
-export enum MarkupLanguage {
-	Markdown = 1,
-	Html = 2,
-}
-
-export interface RenderResultPluginAsset {
-	name: string;
-	mime: string;
-	path: string;
-
-	// For built-in Mardown-it plugins, the asset path is relative (and can be
-	// found inside the @joplin/renderer package), while for external plugins
-	// (content scripts), the path is absolute. We use this property to tell if
-	// it's relative or absolute, as that will inform how it's loaded in various
-	// places.
-	pathIsAbsolute: boolean;
-}
-
-export interface RenderResult {
-	html: string;
-	pluginAssets: RenderResultPluginAsset[];
-	cssStrings: string[];
-}
-
-export interface OptionsResourceModel {
-	isResourceUrl: (url: string)=> boolean;
+export interface PluginOptions {
+	[id: string]: { enabled: boolean };
 }
 
 export interface Options {
 	isSafeMode?: boolean;
 	ResourceModel?: OptionsResourceModel;
 	customCss?: string;
-	extraRendererRules?: any[];
+	extraRendererRules?: ExtraRendererRule[];
 	resourceBaseUrl?: string;
+	pluginOptions?: PluginOptions; // Not sure if needed
+	tempDir?: string; // Not sure if needed
+	fsDriver?: FsDriver; // Not sure if needed
 }
 
-export default class MarkupToHtml {
+export default class MarkupToHtml implements MarkupToHtmlConverter {
 
-	static MARKUP_LANGUAGE_MARKDOWN: number = MarkupLanguage.Markdown;
-	static MARKUP_LANGUAGE_HTML: number = MarkupLanguage.Html;
+	public static MARKUP_LANGUAGE_MARKDOWN: number = MarkupLanguage.Markdown;
+	public static MARKUP_LANGUAGE_HTML: number = MarkupLanguage.Html;
 
-	private renderers_: any = {};
+	private renderers_: Record<string, MarkupRenderer> = {};
 	private options_: Options;
-	private rawMarkdownIt_: any;
+	private rawMarkdownIt_: MarkdownItType;
 
 	public constructor(options: Options = null) {
 		this.options_ = {
-			ResourceModel: {
-				isResourceUrl: () => false,
-			},
+			ResourceModel: defaultResourceModel,
 			isSafeMode: false,
 			...options,
 		};
@@ -62,26 +43,24 @@ export default class MarkupToHtml {
 	private renderer(markupLanguage: MarkupLanguage) {
 		if (this.renderers_[markupLanguage]) return this.renderers_[markupLanguage];
 
-		let RendererClass = null;
+		let renderer: MarkupRenderer;
 
 		if (markupLanguage === MarkupToHtml.MARKUP_LANGUAGE_MARKDOWN) {
-			RendererClass = MdToHtml;
+			renderer = new MdToHtml(this.options_);
 		} else if (markupLanguage === MarkupToHtml.MARKUP_LANGUAGE_HTML) {
-			RendererClass = HtmlToHtml;
+			renderer = new HtmlToHtml(this.options_);
 		} else {
 			throw new Error(`Invalid markup language: ${markupLanguage}`);
 		}
 
-		this.renderers_[markupLanguage] = new RendererClass(this.options_ as any);
+		this.renderers_[markupLanguage] = renderer;
 		return this.renderers_[markupLanguage];
 	}
 
-	public stripMarkup(markupLanguage: MarkupLanguage, markup: string, options: any = null) {
+	public stripMarkup(markupLanguage: MarkupLanguage, markup: string, options: { collapseWhiteSpaces?: boolean } = null) {
 		if (!markup) return '';
 
-		options = Object.assign({}, {
-			collapseWhiteSpaces: false,
-		}, options);
+		options = { collapseWhiteSpaces: false, ...options };
 
 		let output = markup;
 
@@ -109,10 +88,11 @@ export default class MarkupToHtml {
 		if (r.clearCache) r.clearCache();
 	}
 
-	public async render(markupLanguage: MarkupLanguage, markup: string, theme: any, options: any): Promise<RenderResult> {
+	public async render(markupLanguage: MarkupLanguage, markup: string, theme: RendererTheme, options: RenderOptions): Promise<RenderResult> {
 		if (this.options_.isSafeMode) {
+			const htmlentities = new AllHtmlEntities();
 			return {
-				html: `<pre>${markup}</pre>`,
+				html: `<pre>${htmlentities.encode(markup)}</pre>`,
 				cssStrings: [],
 				pluginAssets: [],
 			};
@@ -120,7 +100,7 @@ export default class MarkupToHtml {
 		return this.renderer(markupLanguage).render(markup, theme, options);
 	}
 
-	public async allAssets(markupLanguage: MarkupLanguage, theme: any, noteStyleOptions: NoteStyleOptions = null) {
+	public async allAssets(markupLanguage: MarkupLanguage, theme: RendererTheme, noteStyleOptions: NoteStyleOptions = null) {
 		return this.renderer(markupLanguage).allAssets(theme, noteStyleOptions);
 	}
 }

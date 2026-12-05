@@ -1,10 +1,10 @@
 import { Dispatch } from 'redux';
 
-const { NativeEventEmitter, NativeModules, Platform } = require('react-native');
+import { NativeEventEmitter, NativeModules, Platform } from 'react-native';
 
 interface NotificationData {
-    joplinNotificationId: string;
-    noteId: string;
+	joplinNotificationId: string;
+	noteId: string;
 }
 
 export default async (dispatch: Dispatch) => {

@@ -4,8 +4,8 @@ import { Stripe } from 'stripe';
 import { Subscription, Uuid } from '../services/database/types';
 import { Models } from '../models/factory';
 import { AccountType } from '../models/UserModel';
-import { findPrice, PricePeriod } from '@joplin/lib/utils/joplinCloud';
-import { ErrorWithCode } from './errors';
+import { findPrice, PricePeriod, ProductType } from '@joplin/lib/utils/joplinCloud';
+import { ErrorWithCode, ErrorCode } from './errors';
 const stripeLib = require('stripe');
 
 export interface SubscriptionInfo {
@@ -22,54 +22,69 @@ export function initStripe(): Stripe {
 }
 
 export function priceIdToAccountType(priceId: string): AccountType {
-	const price = findPrice(stripeConfig().prices, { priceId });
+	const price = findPrice(stripeConfig(), { priceId });
 	return price.accountType;
 }
 
 export function accountTypeToPriceId(accountType: AccountType): string {
-	const price = findPrice(stripeConfig().prices, { accountType, period: PricePeriod.Monthly });
+	const price = findPrice(stripeConfig(), { accountType, period: PricePeriod.Monthly });
 	return price.id;
 }
 
-export async function subscriptionInfoByUserId(models: Models, userId: Uuid): Promise<SubscriptionInfo> {
+export async function subscriptionInfoByUserId(stripe: Stripe, models: Models, userId: Uuid): Promise<SubscriptionInfo> {
 	const sub = await models.subscription().byUserId(userId);
-	if (!sub) throw new ErrorWithCode('Could not retrieve subscription info', 'no_sub');
+	if (!sub) throw new ErrorWithCode('Could not retrieve subscription info', ErrorCode.NoSub);
 
-	const stripe = initStripe();
 	const stripeSub = await stripe.subscriptions.retrieve(sub.stripe_subscription_id);
-	if (!stripeSub) throw new ErrorWithCode('Could not retrieve Stripe subscription', 'no_stripe_sub');
+	if (!stripeSub) throw new ErrorWithCode('Could not retrieve Stripe subscription', ErrorCode.NoStripeSub);
 
 	return { sub, stripeSub };
 }
 
-export async function stripePriceIdByUserId(models: Models, userId: Uuid): Promise<string> {
-	const { stripeSub } = await subscriptionInfoByUserId(models, userId);
+export async function stripePriceIdByUserId(stripe: Stripe, models: Models, userId: Uuid): Promise<string> {
+	const { stripeSub } = await subscriptionInfoByUserId(stripe, models, userId);
 	return stripePriceIdByStripeSub(stripeSub);
 }
 
+// Stripe does not guarantee the order of `items.data`, so the subscription item
+// must be located by price rather than by position. A subscription may contain
+// other items, such as add-ons, alongside the plan itself.
+export function subscriptionItemByStripeSub(stripeSub: Stripe.Subscription): Stripe.SubscriptionItem {
+	const items = stripeSub.items.data.filter(item => {
+		if (!item.price?.id) return false;
+		const price = findPrice(stripeConfig(), { priceId: item.price.id }, { throwOnNotFound: false });
+		return price && (price.productType === undefined || price.productType === ProductType.Subscription);
+	});
+
+	if (!items.length) throw new Error(`Could not find a subscription item in Stripe subscription: ${stripeSub.id}`);
+	if (items.length > 1) throw new Error(`More than one subscription item in Stripe subscription: ${stripeSub.id}`);
+
+	return items[0];
+}
+
 export function stripePriceIdByStripeSub(stripeSub: Stripe.Subscription): string {
-	return stripeSub.items.data[0].price.id;
+	return subscriptionItemByStripeSub(stripeSub).price.id;
 }
 
 export async function cancelSubscriptionByUserId(models: Models, userId: Uuid) {
 	const sub = await models.subscription().byUserId(userId);
 	if (!sub) throw new Error(`No subscription for user: ${userId}`);
 	const stripe = initStripe();
-	await stripe.subscriptions.del(sub.stripe_subscription_id);
+	await stripe.subscriptions.cancel(sub.stripe_subscription_id);
 }
 
 export async function cancelSubscription(stripe: Stripe, stripeSubId: string) {
-	await stripe.subscriptions.del(stripeSubId);
+	await stripe.subscriptions.cancel(stripeSubId);
 }
 
-export async function updateSubscriptionType(models: Models, userId: Uuid, newAccountType: AccountType) {
+export async function updateSubscriptionType(stripe: Stripe, models: Models, userId: Uuid, newAccountType: AccountType) {
 	const user = await models.user().load(userId);
 	if (user.account_type === newAccountType) throw new Error(`Account type is already: ${newAccountType}`);
 
-	const { sub, stripeSub } = await subscriptionInfoByUserId(models, userId);
+	const { sub, stripeSub } = await subscriptionInfoByUserId(stripe, models, userId);
 
-	const currentPrice = findPrice(stripeConfig().prices, { priceId: stripePriceIdByStripeSub(stripeSub) });
-	const upgradePrice = findPrice(stripeConfig().prices, { accountType: newAccountType, period: currentPrice.period });
+	const currentPrice = findPrice(stripeConfig(), { priceId: stripePriceIdByStripeSub(stripeSub) });
+	const upgradePrice = findPrice(stripeConfig(), { accountType: newAccountType, period: currentPrice.period });
 
 	const items: Stripe.SubscriptionUpdateParams.Item[] = [];
 
@@ -103,7 +118,6 @@ export async function updateSubscriptionType(models: Models, userId: Uuid, newAc
 	// example, the user could try to upgrade the account a second time.
 	// Although that attempt would most likely fail due the checks above and
 	// the checks in subscriptions.update().
-	const stripe = initStripe();
 	await stripe.subscriptions.update(sub.stripe_subscription_id, { items });
 }
 
@@ -126,7 +140,7 @@ export async function isBetaUser(models: Models, userId: Uuid): Promise<boolean>
 	return !sub;
 }
 
-export function betaUserTrialPeriodDays(userCreatedTime: number, fromDateTime: number = 0, minDays: number = 7): number {
+export function betaUserTrialPeriodDays(userCreatedTime: number, fromDateTime = 0, minDays = 7): number {
 	fromDateTime = fromDateTime ? fromDateTime : Date.now();
 
 	const oneDayMs = 86400 * 1000;
@@ -142,10 +156,64 @@ export function betaStartSubUrl(email: string, accountType: AccountType): string
 	return `${globalConfig().joplinAppBaseUrl}/plans/?email=${encodeURIComponent(email)}&account_type=${encodeURIComponent(accountType)}`;
 }
 
-export async function updateCustomerEmail(models: Models, userId: Uuid, newEmail: string) {
-	const subInfo = await subscriptionInfoByUserId(models, userId);
-	const stripe = initStripe();
+export async function updateCustomerEmail(stripe: Stripe, models: Models, userId: Uuid, newEmail: string) {
+	const subInfo = await subscriptionInfoByUserId(stripe, models, userId);
 	await stripe.customers.update(subInfo.sub.stripe_user_id, {
 		email: newEmail,
 	});
 }
+
+// Currently we only handle FR, because it's required by French administration
+const countryToLocales = (countryCode: string): string[] => {
+	countryCode = countryCode.toUpperCase();
+	if (countryCode === 'FR') return ['fr-FR', 'en-GB'];
+	return ['en-GB'];
+};
+
+export const autoAssignCustomerPreferredLocales = async (stripe: Stripe, customerId: string) => {
+	const customer = await stripe.customers.retrieve(customerId) as Stripe.Customer;
+	if (!customer.address) return;
+
+	const locales = countryToLocales(customer.address.country);
+	await stripe.customers.update(customerId, {
+		preferred_locales: locales,
+	});
+};
+
+enum InvoiceStatus {
+	None = 'none',
+	Paid = 'paid',
+	Unpaid = 'unpaid',
+}
+
+export const getLastInvoiceStatus = async (stripe: Stripe, subscriptionId: string) => {
+	const sub = await stripe.subscriptions.retrieve(subscriptionId, {
+		expand: ['latest_invoice'],
+	});
+
+	const invoice = sub.latest_invoice as Stripe.Invoice;
+	if (!invoice) return InvoiceStatus.None;
+
+	return invoice.paid ? InvoiceStatus.Paid : InvoiceStatus.Unpaid;
+};
+
+// Rechecking an invoice normally should not be necessary since we receive the events from Stripe.
+// However if for some reason the server was down for a long period of time, it may not have picked
+// up that an invoice had been paid during that time. In that case, it's possible call this to
+// manually check the invoice status and update the related flags.
+export const recheckPaymentStatus = async (stripe: Stripe, models: Models, userId: Uuid) => {
+	const subInfo = await subscriptionInfoByUserId(stripe, models, userId);
+
+	const recheckBillingPeriod = async () => {
+		await models.subscription().updateFromStripe(subInfo.sub, subInfo.stripeSub);
+	};
+
+	const recheckInvoice = async () => {
+		const status = await getLastInvoiceStatus(stripe, subInfo.sub.stripe_subscription_id);
+		if (status === InvoiceStatus.None) return;
+		await models.subscription().handlePayment(subInfo.sub.stripe_subscription_id, status === InvoiceStatus.Paid);
+	};
+
+	await recheckBillingPeriod();
+	await recheckInvoice();
+};

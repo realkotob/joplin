@@ -1,113 +1,130 @@
+import * as React from 'react';
+
+import useOnMessage, { HandleMessageCallback, OnMarkForDownloadCallback } from './hooks/useOnMessage';
 import { useRef, useCallback } from 'react';
-
-import Setting from '@joplin/lib/models/Setting';
-import useSource from './hooks/useSource';
-import useOnMessage from './hooks/useOnMessage';
+import { View, ViewStyle } from 'react-native';
+import ExtendedWebView from '../ExtendedWebView';
+import { WebViewControl } from '../ExtendedWebView/types';
 import useOnResourceLongPress from './hooks/useOnResourceLongPress';
+import useRerenderHandler, { ResourceInfo } from './hooks/useRerenderHandler';
+import useSource from './hooks/useSource';
+import { PluginStates } from '@joplin/lib/services/plugins/reducer';
+import { MarkupLanguage } from '@joplin/renderer';
+import shim from '@joplin/lib/shim';
+import CommandService from '@joplin/lib/services/CommandService';
+import { AppState } from '../../utils/types';
+import { connect } from 'react-redux';
+import useWebViewSetup from '../../contentScripts/rendererBundle/useWebViewSetup';
+import { OnScrollCallback } from '../../contentScripts/rendererBundle/types';
+import Logger from '@joplin/utils/Logger';
 
-const React = require('react');
-const { View } = require('react-native');
-const { WebView } = require('react-native-webview');
-const { themeStyle } = require('../global-style.js');
-import BackButtonDialogBox from '../BackButtonDialogBox';
-import { reg } from '@joplin/lib/registry';
+const perfLogger = Logger.create('NoteBodyViewer-perf');
 
 interface Props {
 	themeId: number;
-	style: any;
+	style: ViewStyle;
+	fontSize: number;
 	noteBody: string;
-	noteMarkupLanguage: number;
+	noteMarkupLanguage: MarkupLanguage;
 	highlightedKeywords: string[];
-	noteResources: any;
+	noteResources: Record<string, ResourceInfo>;
 	paddingBottom: number;
+	initialScrollPercent: number|null;
 	noteHash: string;
-	onJoplinLinkClick: Function;
-	onCheckboxChange?: Function;
-	onMarkForDownload?: Function;
-	onLoadEnd?: Function;
+	onCheckboxChange?: HandleMessageCallback;
+	onRequestEditResource?: HandleMessageCallback;
+	onMarkForDownload?: OnMarkForDownloadCallback;
+	onScroll: OnScrollCallback;
+	onLoadEnd?: ()=> void;
+	pluginStates: PluginStates;
+	showNoteLinkIcon: boolean;
 }
 
-const webViewStyle = {
-	backgroundColor: 'transparent',
+const onJoplinLinkClick = async (message: string) => {
+	try {
+		await CommandService.instance().execute('openItem', message);
+	} catch (error) {
+		await shim.showErrorDialog(error.message);
+	}
 };
 
-export default function NoteBodyViewer(props: Props) {
-	const theme = themeStyle(props.themeId);
+function NoteBodyViewer(props: Props) {
+	const webviewRef = useRef<WebViewControl>(null);
 
-	const dialogBoxRef = useRef(null);
-
-	const { source, injectedJs } = useSource(
-		props.noteBody,
-		props.noteMarkupLanguage,
-		props.themeId,
-		props.highlightedKeywords,
-		props.noteResources,
-		props.paddingBottom,
-		props.noteHash
-	);
+	const onScroll = props.onScroll;
 
 	const onResourceLongPress = useOnResourceLongPress(
-		props.onJoplinLinkClick,
-		dialogBoxRef
+		{
+			onJoplinLinkClick,
+			onRequestEditResource: props.onRequestEditResource,
+		},
 	);
 
-	const onMessage = useOnMessage(
-		props.onCheckboxChange,
-		props.noteBody,
-		props.onMarkForDownload,
-		props.onJoplinLinkClick,
-		onResourceLongPress
-	);
+	const onPostMessage = useOnMessage(props.noteBody, {
+		onMarkForDownload: props.onMarkForDownload,
+		onJoplinLinkClick,
+		onRequestEditResource: props.onRequestEditResource,
+		onCheckboxChange: props.onCheckboxChange,
+		onResourceLongPress,
+	});
 
+	const { api: renderer, pageSetup, webViewEventHandlers, hasPluginScripts } = useWebViewSetup({
+		webviewRef,
+		onBodyScroll: onScroll,
+		onPostMessage,
+		pluginStates: props.pluginStates,
+		themeId: props.themeId,
+	});
+
+	useRerenderHandler({
+		renderer,
+		fontSize: props.fontSize,
+		noteBody: props.noteBody,
+		noteMarkupLanguage: props.noteMarkupLanguage,
+		themeId: props.themeId,
+		highlightedKeywords: props.highlightedKeywords,
+		noteResources: props.noteResources,
+		noteHash: props.noteHash,
+		initialScrollPercent: props.initialScrollPercent,
+
+		paddingBottom: props.paddingBottom,
+		showNoteLinkIcon: props.showNoteLinkIcon,
+	});
+
+	const loadStartRef = useRef(Date.now());
+	const onLoadStart = useCallback(() => {
+		loadStartRef.current = Date.now();
+	}, []);
 	const onLoadEnd = useCallback(() => {
+		perfLogger.info(`[perf] WebView onLoadEnd fired ${Date.now() - loadStartRef.current} ms after load start`);
+		webViewEventHandlers.onLoadEnd();
 		if (props.onLoadEnd) props.onLoadEnd();
-	}, [props.onLoadEnd]);
+	}, [props.onLoadEnd, webViewEventHandlers]);
 
-	function onError() {
-		reg.logger().error('WebView error');
-	}
-
-	// On iOS scalesPageToFit work like this:
-	//
-	// Find the widest image, resize it *and everything else* by x% so that
-	// the image fits within the viewport. The problem is that it means if there's
-	// a large image, everything is going to be scaled to a very small size, making
-	// the text unreadable.
-	//
-	// On Android:
-	//
-	// Find the widest elements and scale them (and them only) to fit within the viewport
-	// It means it's going to scale large images, but the text will remain at the normal
-	// size.
-	//
-	// That means we can use scalesPageToFix on Android but not on iOS.
-	// The weird thing is that on iOS, scalesPageToFix=false along with a CSS
-	// rule "img { max-width: 100% }", works like scalesPageToFix=true on Android.
-	// So we use scalesPageToFix=false on iOS along with that CSS rule.
-	//
-	// 2020-10-15: As we've now fully switched to WebKit for iOS (useWebKit=true) and
-	// since the WebView package went through many versions it's possible that
-	// the above no longer applies.
-
-	const BackButtonDialogBox_ = BackButtonDialogBox as any;
+	const { html, js } = useSource(pageSetup, props.themeId);
 
 	return (
 		<View style={props.style}>
-			<WebView
-				theme={theme}
-				useWebKit={true}
-				allowingReadAccessToURL={`file://${Setting.value('resourceDir')}`}
-				style={webViewStyle}
-				source={source}
-				injectedJavaScript={injectedJs.join('\n')}
-				originWhitelist={['file://*', './*', 'http://*', 'https://*']}
+			<ExtendedWebView
+				ref={webviewRef}
+				webviewInstanceId='NoteBodyViewer'
+				testID='NoteBodyViewer'
+				html={html}
+				allowFileAccessFromJs={true}
+				injectedJavaScript={js}
 				mixedContentMode="always"
-				allowFileAccess={true}
+				onLoadStart={onLoadStart}
 				onLoadEnd={onLoadEnd}
-				onError={onError}
-				onMessage={onMessage}
+				onMessage={webViewEventHandlers.onMessage}
+				hasPluginScripts={hasPluginScripts}
 			/>
-			<BackButtonDialogBox_ ref={dialogBoxRef}/>
 		</View>
 	);
 }
+
+export default connect((state: AppState) => ({
+	themeId: state.settings.theme,
+	fontSize: state.settings['style.viewer.fontSize'],
+	pluginStates: state.pluginService.plugins,
+	showNoteLinkIcon: state.settings['notes.showNoteLinkIcon'],
+}))(NoteBodyViewer);

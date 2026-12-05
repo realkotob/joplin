@@ -1,27 +1,27 @@
 import AsyncActionQueue from '../AsyncActionQueue';
-const EventEmitter = require('events');
+import { EventEmitter } from 'events';
 
 class UndoQueue {
 
-	private inner_: any[] = [];
-	private size_: number = 20;
+	private inner_: unknown[] = [];
+	private size_ = 20;
 
-	pop() {
+	public pop() {
 		return this.inner_.pop();
 	}
 
-	push(e: any) {
+	public push(e: unknown) {
 		this.inner_.push(e);
 		while (this.length > this.size_) {
-			this.inner_.splice(0,1);
+			this.inner_.splice(0, 1);
 		}
 	}
 
-	get length(): number {
+	public get length(): number {
 		return this.inner_.length;
 	}
 
-	at(index: number): any {
+	public at(index: number): unknown {
 		return this.inner_[index];
 	}
 
@@ -32,35 +32,37 @@ export default class UndoRedoService {
 	private pushAsyncQueue: AsyncActionQueue = new AsyncActionQueue(700);
 	private undoStates: UndoQueue = new UndoQueue();
 	private redoStates: UndoQueue = new UndoQueue();
-	private eventEmitter: any = new EventEmitter();
-	private isUndoing: boolean = false;
+	private eventEmitter: EventEmitter = new EventEmitter();
+	private isUndoing = false;
 
-	constructor() {
+	public constructor() {
 		this.push = this.push.bind(this);
 	}
 
-	on(eventName: string, callback: Function) {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- EventEmitter events carry heterogeneous payloads by name
+	public on(eventName: string, callback: (...args: any[])=> void) {
 		return this.eventEmitter.on(eventName, callback);
 	}
 
-	off(eventName: string, callback: Function) {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- See on() above
+	public off(eventName: string, callback: (...args: any[])=> void) {
 		return this.eventEmitter.removeListener(eventName, callback);
 	}
 
-	push(state: any) {
+	public push(state: unknown) {
 		this.undoStates.push(state);
 		this.redoStates = new UndoQueue();
 		this.eventEmitter.emit('stackChange');
 	}
 
-	schedulePush(state: any) {
+	public schedulePush(state: unknown) {
 		this.pushAsyncQueue.push(async () => {
 			this.push(state);
 		});
 	}
 
-	async undo(redoState: any) {
-		if (this.isUndoing) return;
+	public async undo(redoState: unknown) {
+		if (this.isUndoing) return undefined;
 		if (!this.canUndo) throw new Error('Nothing to undo');
 		this.isUndoing = true;
 		await this.pushAsyncQueue.processAllNow();
@@ -71,8 +73,8 @@ export default class UndoRedoService {
 		return state;
 	}
 
-	async redo(undoState: any) {
-		if (this.isUndoing) return;
+	public async redo(undoState: unknown) {
+		if (this.isUndoing) return undefined;
 		if (!this.canRedo) throw new Error('Nothing to redo');
 		this.isUndoing = true;
 		await this.pushAsyncQueue.processAllNow();
@@ -83,7 +85,7 @@ export default class UndoRedoService {
 		return state;
 	}
 
-	async reset() {
+	public async reset() {
 		this.undoStates = new UndoQueue();
 		this.redoStates = new UndoQueue();
 		this.isUndoing = false;
@@ -92,11 +94,11 @@ export default class UndoRedoService {
 		return output;
 	}
 
-	get canUndo(): boolean {
+	public get canUndo(): boolean {
 		return !!this.undoStates.length;
 	}
 
-	get canRedo(): boolean {
+	public get canRedo(): boolean {
 		return !!this.redoStates.length;
 	}
 

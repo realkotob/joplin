@@ -3,8 +3,8 @@ import ViewController from './ViewController';
 import shim from '../../shim';
 import { ViewHandle } from './utils/createViewHandle';
 import { ContentScriptType } from './api/types';
-import Logger from '../../Logger';
-const EventEmitter = require('events');
+import Logger from '@joplin/utils/Logger';
+import { EventEmitter } from 'events';
 
 const logger = Logger.create('Plugin');
 
@@ -21,6 +21,10 @@ interface ContentScripts {
 	[type: string]: ContentScript[];
 }
 
+type OnUnloadListener = ()=> void;
+export type MessageListenerCallback = (message: unknown)=> Promise<unknown>;
+export type PluginDispatchCallback = (action: { type: string; [key: string]: unknown })=> void;
+
 export default class Plugin {
 
 	private baseDir_: string;
@@ -28,15 +32,19 @@ export default class Plugin {
 	private scriptText_: string;
 	private viewControllers_: ViewControllers = {};
 	private contentScripts_: ContentScripts = {};
-	private dispatch_: Function;
-	private eventEmitter_: any;
-	private devMode_: boolean = false;
-	private messageListener_: Function = null;
-	private contentScriptMessageListeners_: Record<string, Function> = {};
+	private dispatch_: PluginDispatchCallback;
+	private eventEmitter_: EventEmitter;
+	private devMode_ = false;
+	private builtIn_ = false;
+	private messageListener_: MessageListenerCallback = null;
+	private contentScriptMessageListeners_: Record<string, MessageListenerCallback> = {};
 	private dataDir_: string;
-	private dataDirCreated_: boolean = false;
+	private dataDirCreated_ = false;
+	private hasErrors_ = false;
+	private running_ = false;
+	private onUnloadListeners_: OnUnloadListener[] = [];
 
-	constructor(baseDir: string, manifest: PluginManifest, scriptText: string, dispatch: Function, dataDir: string) {
+	public constructor(baseDir: string, manifest: PluginManifest, scriptText: string, dispatch: PluginDispatchCallback, dataDir: string) {
 		this.baseDir_ = shim.fsDriver().resolve(baseDir);
 		this.manifest_ = manifest;
 		this.scriptText_ = scriptText;
@@ -57,6 +65,14 @@ export default class Plugin {
 		this.devMode_ = v;
 	}
 
+	public get builtIn(): boolean {
+		return this.builtIn_;
+	}
+
+	public set builtIn(builtIn: boolean) {
+		this.builtIn_ = builtIn;
+	}
+
 	public get manifest(): PluginManifest {
 		return this.manifest_;
 	}
@@ -69,7 +85,19 @@ export default class Plugin {
 		return this.baseDir_;
 	}
 
-	public async dataDir(): Promise<string> {
+	public get running(): boolean {
+		return this.running_;
+	}
+
+	public set running(running: boolean) {
+		this.running_ = running;
+	}
+
+	public get dataDir(): string {
+		return shim.fsDriver().resolve(this.dataDir_);
+	}
+
+	public async createAndGetDataDir(): Promise<string> {
 		if (this.dataDirCreated_) return this.dataDir_;
 
 		if (!(await shim.fsDriver().exists(this.dataDir_))) {
@@ -84,15 +112,23 @@ export default class Plugin {
 		return Object.keys(this.viewControllers_).length;
 	}
 
-	public on(eventName: string, callback: Function) {
+	public get hasErrors(): boolean {
+		return this.hasErrors_;
+	}
+
+	public set hasErrors(hasErrors: boolean) {
+		this.hasErrors_ = hasErrors;
+	}
+
+	public on(eventName: string, callback: (...args: unknown[])=> void) {
 		return this.eventEmitter_.on(eventName, callback);
 	}
 
-	public off(eventName: string, callback: Function) {
+	public off(eventName: string, callback: (...args: unknown[])=> void) {
 		return this.eventEmitter_.removeListener(eventName, callback);
 	}
 
-	public emit(eventName: string, event: any = null) {
+	public emit(eventName: string, event: unknown = null) {
 		return this.eventEmitter_.emit(eventName, event);
 	}
 
@@ -138,12 +174,20 @@ export default class Plugin {
 		this.viewControllers_[v.handle] = v;
 	}
 
+	public removeViewController(v: ViewController) {
+		delete this.viewControllers_[v.handle];
+	}
+
+	public hasViewController(handle: ViewHandle) {
+		return !!this.viewControllers_[handle];
+	}
+
 	public viewController(handle: ViewHandle): ViewController {
 		if (!this.viewControllers_[handle]) throw new Error(`View not found: ${handle}`);
 		return this.viewControllers_[handle];
 	}
 
-	public deprecationNotice(goneInVersion: string, message: string, isError: boolean = false) {
+	public deprecationNotice(goneInVersion: string, message: string, isError = false) {
 		if (isError) {
 			throw new Error(`"${this.id}": No longer supported: ${message} (deprecated since version ${goneInVersion})`);
 		} else {
@@ -151,16 +195,16 @@ export default class Plugin {
 		}
 	}
 
-	public emitMessage(message: any) {
-		if (!this.messageListener_) return;
+	public emitMessage(message: unknown) {
+		if (!this.messageListener_) return undefined;
 		return this.messageListener_(message);
 	}
 
-	public onMessage(callback: any) {
+	public onMessage(callback: MessageListenerCallback) {
 		this.messageListener_ = callback;
 	}
 
-	public onContentScriptMessage(id: string, callback: any) {
+	public onContentScriptMessage(id: string, callback: MessageListenerCallback) {
 		if (!this.contentScriptById(id)) {
 			// The script could potentially be registered later on, but still
 			// best to print a warning to notify the user of a possible bug.
@@ -170,9 +214,29 @@ export default class Plugin {
 		this.contentScriptMessageListeners_[id] = callback;
 	}
 
-	public emitContentScriptMessage(id: string, message: any) {
-		if (!this.contentScriptMessageListeners_[id]) return;
+	public emitContentScriptMessage(id: string, message: unknown) {
+		if (!this.contentScriptMessageListeners_[id]) return undefined;
 		return this.contentScriptMessageListeners_[id](message);
+	}
+
+	public addOnUnloadListener(callback: OnUnloadListener) {
+		this.onUnloadListeners_.push(callback);
+	}
+
+	public removeOnUnloadListener(callback: OnUnloadListener) {
+		this.onUnloadListeners_ = this.onUnloadListeners_.filter(other => other !== callback);
+	}
+
+	public onUnload() {
+		for (const callback of this.onUnloadListeners_) {
+			callback();
+		}
+		this.onUnloadListeners_ = [];
+
+		this.dispatch_({
+			type: 'PLUGIN_UNLOAD',
+			pluginId: this.id,
+		});
 	}
 
 }

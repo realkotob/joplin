@@ -4,24 +4,23 @@ import { RouteType } from '../../utils/types';
 import { AppContext, HttpMethod } from '../../utils/types';
 import { bodyFields, contextSessionId, formParse } from '../../utils/requestUtils';
 import { ErrorBadRequest, ErrorForbidden, ErrorNotFound, ErrorUnprocessableEntity } from '../../utils/errors';
-import { User, UserFlag, UserFlagType, Uuid } from '../../services/database/types';
-import config from '../../config';
+import { User, UserFlag, Uuid } from '../../services/database/types';
+import config, { isUsingExternalAuth } from '../../config';
 import { View } from '../../services/MustacheService';
 import defaultView from '../../utils/defaultView';
 import { AclAction } from '../../models/BaseModel';
 import { NotificationKey } from '../../models/NotificationModel';
-import { AccountType, accountTypeOptions, accountTypeToString } from '../../models/UserModel';
-import uuidgen from '../../utils/uuidgen';
-import { formatMaxItemSize, formatMaxTotalSize, formatTotalSize, formatTotalSizePercent, yesOrNo } from '../../utils/strings';
-import { getCanShareFolder, totalSizeClass } from '../../models/utils/user';
-import { yesNoDefaultOptions, yesNoOptions } from '../../utils/views/select';
+import { accountTypeOptions, accountTypeToString, getNextSubscriptionPlan } from '../../models/UserModel';
 import { confirmUrl, stripePortalUrl } from '../../utils/urlUtils';
-import { cancelSubscriptionByUserId, updateCustomerEmail, updateSubscriptionType } from '../../utils/stripe';
-import { createCsrfTag } from '../../utils/csrf';
+import { initStripe, updateCustomerEmail } from '../../utils/stripe';
+import { checkNotCrossSiteRequest, createCsrfTag } from '../../utils/csrf';
 import { formatDateTime } from '../../utils/time';
 import { cookieSet } from '../../utils/cookies';
-import { startImpersonating, stopImpersonating } from './utils/users/impersonate';
 import { userFlagToString } from '../../models/UserFlagModel';
+import { stopImpersonating } from '../admin/utils/users/impersonate';
+import { _ } from '@joplin/lib/locale';
+import { getIsMFAEnabled } from '../../models/utils/user';
+import { TokenPurpose } from '../../models/TokenModel';
 
 export interface CheckRepeatPasswordInput {
 	password: string;
@@ -39,117 +38,50 @@ export function checkRepeatPassword(fields: CheckRepeatPasswordInput, required: 
 	return '';
 }
 
-function boolOrDefaultToValue(fields: any, fieldName: string): number | null {
-	if (fields[fieldName] === '') return null;
-	const output = Number(fields[fieldName]);
-	if (isNaN(output) || (output !== 0 && output !== 1)) throw new Error(`Invalid value for ${fieldName}`);
-	return output;
-}
-
-function intOrDefaultToValue(fields: any, fieldName: string): number | null {
-	if (fields[fieldName] === '') return null;
-	const output = Number(fields[fieldName]);
-	if (isNaN(output)) throw new Error(`Invalid value for ${fieldName}`);
-	return output;
-}
-
-function makeUser(isNew: boolean, fields: any): User {
+function makeUser(userId: Uuid, fields: Record<string, unknown>): User {
 	const user: User = {};
 
-	if ('email' in fields) user.email = fields.email;
-	if ('full_name' in fields) user.full_name = fields.full_name;
-	if ('is_admin' in fields) user.is_admin = fields.is_admin;
-	if ('max_item_size' in fields) user.max_item_size = intOrDefaultToValue(fields, 'max_item_size');
-	if ('max_total_item_size' in fields) user.max_total_item_size = intOrDefaultToValue(fields, 'max_total_item_size');
-	if ('can_share_folder' in fields) user.can_share_folder = boolOrDefaultToValue(fields, 'can_share_folder');
-	if ('can_upload' in fields) user.can_upload = intOrDefaultToValue(fields, 'can_upload');
-	if ('account_type' in fields) user.account_type = Number(fields.account_type);
+	if ('email' in fields) user.email = fields.email as string;
+	if ('full_name' in fields) user.full_name = fields.full_name as string;
 
-	const password = checkRepeatPassword(fields, false);
+	const password = checkRepeatPassword(fields as unknown as CheckRepeatPasswordInput, false);
 	if (password) user.password = password;
 
-	if (!isNew) user.id = fields.id;
-
-	if (isNew) {
-		user.must_set_password = user.password ? 0 : 1;
-		user.password = user.password ? user.password : uuidgen();
-	}
+	user.id = userId;
 
 	return user;
 }
 
-function defaultUser(): User {
-	return {};
-}
-
-function userIsNew(path: SubPath): boolean {
-	return path.id === 'new';
-}
-
-function userIsMe(path: SubPath): boolean {
-	return path.id === 'me';
+interface FormFields {
+	id: Uuid;
+	post_button: string;
+	current_password: string;
+	update_subscription_basic_button: string;
+	update_subscription_pro_button: string;
+	stop_impersonate_button: string;
+	send_account_confirmation_email: string;
 }
 
 const router = new Router(RouteType.Web);
 
-router.get('users', async (_path: SubPath, ctx: AppContext) => {
-	const userModel = ctx.joplin.models.user();
-	await userModel.checkIfAllowed(ctx.joplin.owner, AclAction.List);
-
-	const users = await userModel.all();
-
-	users.sort((u1: User, u2: User) => {
-		if (u1.full_name && u2.full_name) return u1.full_name.toLowerCase() < u2.full_name.toLowerCase() ? -1 : +1;
-		if (u1.full_name && !u2.full_name) return +1;
-		if (!u1.full_name && u2.full_name) return -1;
-		return u1.email.toLowerCase() < u2.email.toLowerCase() ? -1 : +1;
-	});
-
-	const view: View = defaultView('users', 'Users');
-	view.content.users = users.map(user => {
-		return {
-			...user,
-			displayName: user.full_name ? user.full_name : '(not set)',
-			formattedItemMaxSize: formatMaxItemSize(user),
-			formattedTotalSize: formatTotalSize(user),
-			formattedMaxTotalSize: formatMaxTotalSize(user),
-			formattedTotalSizePercent: formatTotalSizePercent(user),
-			totalSizeClass: totalSizeClass(user),
-			formattedAccountType: accountTypeToString(user.account_type),
-			formattedCanShareFolder: yesOrNo(getCanShareFolder(user)),
-			rowClassName: user.enabled ? '' : 'is-disabled',
-		};
-	});
-	return view;
-});
-
-router.get('users/:id', async (path: SubPath, ctx: AppContext, user: User = null, error: any = null) => {
+router.get('users/:id', async (path: SubPath, ctx: AppContext, formUser: User = null, error: Error | null = null) => {
 	const owner = ctx.joplin.owner;
-	const isMe = userIsMe(path);
-	const isNew = userIsNew(path);
-	const models = ctx.joplin.models;
-	const userId = userIsMe(path) ? owner.id : path.id;
+	if (path.id !== 'me' && path.id !== owner.id) throw new ErrorForbidden();
 
-	user = !isNew ? user || await models.user().load(userId) : null;
-	if (isNew && !user) user = defaultUser();
+	const models = ctx.joplin.models;
+	const userId = owner.id;
+
+	const user = await models.user().load(userId);
 
 	await models.user().checkIfAllowed(ctx.joplin.owner, AclAction.Read, user);
 
-	let postUrl = '';
-
-	if (isNew) {
-		postUrl = `${config().baseUrl}/users/new`;
-	} else if (isMe) {
-		postUrl = `${config().baseUrl}/users/me`;
-	} else {
-		postUrl = `${config().baseUrl}/users/${user.id}`;
-	}
+	const postUrl = `${config().baseUrl}/users/me`;
 
 	interface UserFlagView extends UserFlag {
 		message: string;
 	}
 
-	let userFlagViews: UserFlagView[] = isNew ? [] : (await models.userFlag().allByUserId(user.id)).map(f => {
+	let userFlagViews: UserFlagView[] = (await models.userFlag().allByUserId(user.id)).map(f => {
 		return {
 			...f,
 			message: userFlagToString(f),
@@ -162,43 +94,45 @@ router.get('users/:id', async (path: SubPath, ctx: AppContext, user: User = null
 
 	if (!owner.is_admin) userFlagViews = [];
 
-	const subscription = !isNew ? await ctx.joplin.models.subscription().byUserId(userId) : null;
+	const subscription = await ctx.joplin.models.subscription().byUserId(userId);
 
 	const view: View = defaultView('user', 'Profile');
-	view.content.user = user;
-	view.content.isNew = isNew;
-	view.content.buttonTitle = isNew ? 'Create user' : 'Update profile';
+	view.content.user = formUser ? formUser : user;
+	view.content.buttonTitle = _('Update profile');
 	view.content.error = error;
 	view.content.postUrl = postUrl;
-	view.content.showDisableButton = !isNew && !!owner.is_admin && owner.id !== user.id && user.enabled;
 	view.content.csrfTag = await createCsrfTag(ctx);
+	view.content.showSendAccountConfirmationEmailButton = !user.email_confirmed;
+	view.content.isMFAFeatureEnabled = config().MFA_ENABLED;
+	view.content.hasMFAEnabled = getIsMFAEnabled(user);
 
 	if (subscription) {
 		const lastPaymentAttempt = models.subscription().lastPaymentAttempt(subscription);
 
 		view.content.subscription = subscription;
-		view.content.showManageSubscription = !isNew;
-		view.content.showUpdateSubscriptionBasic = !isNew && !!owner.is_admin && user.account_type !== AccountType.Basic;
-		view.content.showUpdateSubscriptionPro = !isNew && user.account_type !== AccountType.Pro;
+
+		const { downgradeTo, upgradeTo } = getNextSubscriptionPlan(user.account_type);
+		view.content.showUpgradeSubscription = !!upgradeTo;
+		view.content.showDowngradeSubscription = !!downgradeTo;
+		view.content.upgradeSubscriptionPlan = upgradeTo && accountTypeToString(upgradeTo);
+
 		view.content.subLastPaymentStatus = lastPaymentAttempt.status;
 		view.content.subLastPaymentDate = formatDateTime(lastPaymentAttempt.time);
 	}
 
-	view.content.showImpersonateButton = !isNew && !!owner.is_admin && user.enabled && user.id !== owner.id;
-	view.content.showRestoreButton = !isNew && !!owner.is_admin && !user.enabled;
-	view.content.showResetPasswordButton = !isNew && owner.is_admin && user.enabled;
-	view.content.canShareFolderOptions = yesNoDefaultOptions(user, 'can_share_folder');
-	view.content.canUploadOptions = yesNoOptions(user, 'can_upload');
 	view.content.hasFlags = !!userFlagViews.length;
 	view.content.userFlagViews = userFlagViews;
 	view.content.stripePortalUrl = stripePortalUrl();
+
+	const isExternalAuth = isUsingExternalAuth(config());
+	view.content.disabledIfExternalAuth = isExternalAuth && user.is_external ? 'disabled' : '';
 
 	view.jsFiles.push('zxcvbn');
 	view.cssFiles.push('index/user');
 
 	if (config().accountTypesEnabled) {
 		view.content.showAccountTypes = true;
-		view.content.accountTypes = accountTypeOptions().map((o: any) => {
+		view.content.accountTypes = accountTypeOptions().map((o: { value: number; selected?: boolean }) => {
 			o.selected = user.account_type === o.value;
 			return o;
 		});
@@ -212,14 +146,15 @@ router.publicSchemas.push('users/:id/confirm');
 router.get('users/:id/confirm', async (path: SubPath, ctx: AppContext, error: Error = null) => {
 	const models = ctx.joplin.models;
 	const userId = path.id;
-	const token = ctx.query.token;
+	const token = ctx.query.token as string;
 
 	if (!token) throw new ErrorBadRequest('Missing token');
 
 	const beforeChangingEmailHandler = async (newEmail: string) => {
 		if (config().stripe.enabled) {
 			try {
-				await updateCustomerEmail(models, userId, newEmail);
+				const stripe = initStripe();
+				await updateCustomerEmail(stripe, models, userId, newEmail);
 			} catch (error) {
 				if (['no_sub', 'no_stripe_sub'].includes(error.code)) {
 					// ok - the user just doesn't have a subscription
@@ -231,7 +166,12 @@ router.get('users/:id/confirm', async (path: SubPath, ctx: AppContext, error: Er
 		}
 	};
 
-	if (ctx.query.confirm_email !== '0') await models.user().processEmailConfirmation(userId, token, beforeChangingEmailHandler);
+	if (ctx.query.confirm_email !== '0') {
+		await models.user().processEmailConfirmation(userId, token, beforeChangingEmailHandler);
+	} else {
+		// Otherwise this page would reveal whether an account exists, and the email of an account without a password
+		await models.token().checkToken(userId, token, TokenPurpose.AccountConfirmation);
+	}
 
 	const user = await models.user().load(userId);
 	if (!user) throw new ErrorNotFound(`No such user: ${userId}`);
@@ -252,7 +192,7 @@ router.get('users/:id/confirm', async (path: SubPath, ctx: AppContext, error: Er
 
 		return view;
 	} else {
-		await models.token().deleteByValue(userId, token);
+		await models.token().deleteByValue(userId, token, TokenPurpose.AccountConfirmation);
 		await models.notification().add(userId, NotificationKey.EmailConfirmed);
 
 		if (ctx.joplin.owner) {
@@ -270,16 +210,29 @@ interface SetPasswordFormData {
 }
 
 router.post('users/:id/confirm', async (path: SubPath, ctx: AppContext) => {
+	checkNotCrossSiteRequest(ctx);
 	const userId = path.id;
 
 	try {
 		const fields = await bodyFields<SetPasswordFormData>(ctx.req);
-		await ctx.joplin.models.token().checkToken(userId, fields.token);
+		await ctx.joplin.models.token().checkToken(userId, fields.token, TokenPurpose.AccountConfirmation);
+
+		// Only an account that has never had a password set can get one from
+		// this end point. Otherwise a confirmation token - which can be
+		// obtained for any email address via the Stripe checkout flow - would
+		// be enough to take over an established account. To change a known
+		// password use the profile page; to replace a forgotten one use the
+		// password reset flow.
+		const user = await ctx.joplin.models.user().load(userId);
+		if (!user) throw new ErrorNotFound(`No such user: ${userId}`);
+		if (!user.must_set_password) throw new ErrorForbidden('This account already has a password. Please login, or use the password reset form.');
+		// The session below is created without asking for the MFA code
+		if (getIsMFAEnabled(user)) throw new ErrorForbidden('This account has multi-factor authentication enabled. Please use the password reset form.');
 
 		const password = checkRepeatPassword(fields, true);
 
 		await ctx.joplin.models.user().save({ id: userId, password, must_set_password: 0 });
-		await ctx.joplin.models.token().deleteByValue(userId, fields.token);
+		await ctx.joplin.models.token().deleteByValue(userId, fields.token, TokenPurpose.AccountConfirmation);
 
 		const session = await ctx.joplin.models.session().createUserSession(userId);
 		cookieSet(ctx, 'sessionId', session.id);
@@ -295,91 +248,52 @@ router.post('users/:id/confirm', async (path: SubPath, ctx: AppContext) => {
 
 router.alias(HttpMethod.POST, 'users/:id', 'users');
 
-interface FormFields {
-	id: Uuid;
-	post_button: string;
-	disable_button: string;
-	restore_button: string;
-	cancel_subscription_button: string;
-	send_account_confirmation_email: string;
-	update_subscription_basic_button: string;
-	update_subscription_pro_button: string;
-	// user_cancel_subscription_button: string;
-	impersonate_button: string;
-	stop_impersonate_button: string;
-	delete_user_flags: string;
-}
-
 router.post('users', async (path: SubPath, ctx: AppContext) => {
-	let user: User = {};
 	const owner = ctx.joplin.owner;
-	const userId = userIsMe(path) ? owner.id : path.id;
+
+	if (path.id && path.id !== 'me' && path.id !== owner.id) throw new ErrorForbidden();
+
+	const models = ctx.joplin.models;
+	let user: User = null;
 
 	try {
 		const body = await formParse(ctx.req);
 		const fields = body.fields as FormFields;
-		const isNew = userIsNew(path);
-		if (userIsMe(path)) fields.id = userId;
-		user = makeUser(isNew, fields);
 
-		const models = ctx.joplin.models;
+		if (fields.id && fields.id !== owner.id) throw new ErrorForbidden();
+
+		user = makeUser(owner.id, fields as unknown as Record<string, unknown>);
 
 		if (fields.post_button) {
 			const userToSave: User = models.user().fromApiInput(user);
-			await models.user().checkIfAllowed(owner, isNew ? AclAction.Create : AclAction.Update, userToSave);
+			await models.user().checkIfAllowed(owner, AclAction.Update, userToSave);
+			const newEmail = userToSave.email ? await models.user().newEmailToConfirm(owner, userToSave.email) : '';
+			if (userToSave.password || newEmail) await models.user().checkCurrentPassword(owner.id, fields.current_password, ctx.joplin.services);
 
-			if (isNew) {
-				await models.user().save(userToSave);
-			} else {
-				if (userToSave.email && !owner.is_admin) {
-					await models.user().initiateEmailChange(userId, userToSave.email);
-					delete userToSave.email;
-				}
+			if (newEmail) delete userToSave.email;
+			await models.user().save(userToSave, { isNew: false });
 
-				await models.user().save(userToSave, { isNew: false });
+			// After saving, since a password change cancels any pending email change
+			if (newEmail) await models.user().initiateEmailChange(owner.id, newEmail);
 
-				// When changing the password, we also clear all session IDs for
-				// that user, except the current one (otherwise they would be
-				// logged out).
-				if (userToSave.password) await models.session().deleteByUserId(userToSave.id, contextSessionId(ctx));
+			// When changing the password, we also clear all session IDs for
+			// that user, except the current one (otherwise they would be
+			// logged out).
+			if (userToSave.password) {
+				await models.session().deleteByUserId(userToSave.id, contextSessionId(ctx));
+				await models.application().deleteByUserId(userToSave.id);
 			}
+		} else if (fields.send_account_confirmation_email) {
+			// Sent to the stored address, never to the one in the form, as the token confirms whichever address receives it
+			if (!owner.email_confirmed) await models.user().sendAccountConfirmationEmail(owner);
 		} else if (fields.stop_impersonate_button) {
-			await stopImpersonating(ctx);
-			return redirect(ctx, config().baseUrl);
-		} else if (owner.is_admin) {
-			if (fields.disable_button || fields.restore_button) {
-				const user = await models.user().load(path.id);
-				await models.user().checkIfAllowed(owner, AclAction.Delete, user);
-				await models.userFlag().toggle(user.id, UserFlagType.ManuallyDisabled, !fields.restore_button);
-			} else if (fields.send_account_confirmation_email) {
-				const user = await models.user().load(path.id);
-				await models.user().save({ id: user.id, must_set_password: 1 });
-				await models.user().sendAccountConfirmationEmail(user);
-			} else if (fields.impersonate_button) {
-				await startImpersonating(ctx, userId);
-				return redirect(ctx, config().baseUrl);
-			} else if (fields.cancel_subscription_button) {
-				await cancelSubscriptionByUserId(models, userId);
-			} else if (fields.update_subscription_basic_button) {
-				await updateSubscriptionType(models, userId, AccountType.Basic);
-			} else if (fields.update_subscription_pro_button) {
-				await updateSubscriptionType(models, userId, AccountType.Pro);
-			} else if (fields.delete_user_flags) {
-				const userFlagTypes: UserFlagType[] = [];
-				for (const key of Object.keys(fields)) {
-					if (key.startsWith('user_flag_')) {
-						const type = Number(key.substr(10));
-						userFlagTypes.push(type);
-					}
-				}
-
-				await models.userFlag().removeMulti(userId, userFlagTypes);
-			} else {
-				throw new Error('Invalid form button');
-			}
+			const returnUrl = await stopImpersonating(ctx);
+			return redirect(ctx, returnUrl ? returnUrl : config().baseUrl);
+		} else {
+			throw new Error('Invalid form button');
 		}
 
-		return redirect(ctx, `${config().baseUrl}/users${userIsMe(path) ? '/me' : `/${userId}`}`);
+		return redirect(ctx, `${config().baseUrl}/users/me`);
 	} catch (error) {
 		error.message = `Error: Your changes were not saved: ${error.message}`;
 		if (error instanceof ErrorForbidden) throw error;

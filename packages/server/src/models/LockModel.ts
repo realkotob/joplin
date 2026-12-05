@@ -2,8 +2,10 @@ import BaseModel, { UuidType } from './BaseModel';
 import { Uuid } from '../services/database/types';
 import { LockType, Lock, LockClientType, defaultLockTtl, activeLock } from '@joplin/lib/services/synchronizer/LockHandler';
 import { Value } from './KeyValueModel';
-import { ErrorConflict, ErrorUnprocessableEntity } from '../utils/errors';
-import uuidgen from '../utils/uuidgen';
+import { ErrorConflict, ErrorUnprocessableEntity, ErrorCode } from '../utils/errors';
+import { uuidgen } from '@joplin/lib/uuid';
+
+const maxLocksPerUser = 50;
 
 export default class LockModel extends BaseModel<Lock> {
 
@@ -30,7 +32,8 @@ export default class LockModel extends BaseModel<Lock> {
 	protected async validate(lock: Lock): Promise<Lock> {
 		if (![LockType.Sync, LockType.Exclusive].includes(lock.type)) throw new ErrorUnprocessableEntity(`Invalid lock type: ${lock.type}`);
 		if (![LockClientType.Desktop, LockClientType.Mobile, LockClientType.Cli].includes(lock.clientType)) throw new ErrorUnprocessableEntity(`Invalid lock client type: ${lock.clientType}`);
-		if (lock.clientId.length > 64) throw new ErrorUnprocessableEntity(`Invalid client ID length: ${lock.clientId}`);
+		// Clients send a 32-character hex id. Anything else (e.g. an array with a length) would be stored as is.
+		if (typeof lock.clientId !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(lock.clientId)) throw new ErrorUnprocessableEntity('Invalid client ID');
 		return lock;
 	}
 
@@ -59,7 +62,7 @@ export default class LockModel extends BaseModel<Lock> {
 			const exclusiveLock = activeLock(locks, new Date(), this.lockTtl, LockType.Exclusive);
 
 			if (exclusiveLock) {
-				throw new ErrorConflict(`Cannot acquire lock because there is already an exclusive lock for client: ${exclusiveLock.clientType} #${exclusiveLock.clientId}`, 'hasExclusiveLock');
+				throw new ErrorConflict(`Cannot acquire lock because there is already an exclusive lock for client: ${exclusiveLock.clientType} #${exclusiveLock.clientId}`, ErrorCode.HasExclusiveSyncLock);
 			}
 
 			const syncLock = activeLock(locks, new Date(), this.lockTtl, LockType.Sync, clientType, clientId);
@@ -72,6 +75,9 @@ export default class LockModel extends BaseModel<Lock> {
 
 				locks = locks.map(l => l.id === syncLock.id ? output : l);
 			} else {
+				// The locks are stored outside the storage quota and reloaded on every request
+				if (locks.length >= maxLocksPerUser) throw new ErrorConflict(`Cannot acquire lock because there are already ${locks.length} active locks`);
+
 				output = {
 					id: uuidgen(),
 					type: LockType.Sync,
@@ -111,7 +117,7 @@ export default class LockModel extends BaseModel<Lock> {
 
 					return JSON.stringify(locks);
 				} else {
-					throw new ErrorConflict(`Cannot acquire lock because there is already an exclusive lock for client: ${exclusiveLock.clientType} #${exclusiveLock.clientId}`, 'hasExclusiveLock');
+					throw new ErrorConflict(`Cannot acquire lock because there is already an exclusive lock for client: ${exclusiveLock.clientType} #${exclusiveLock.clientId}`, ErrorCode.HasExclusiveSyncLock);
 				}
 			}
 
@@ -121,7 +127,7 @@ export default class LockModel extends BaseModel<Lock> {
 				if (syncLock.clientId === clientId) {
 					locks = locks.filter(l => l.id !== syncLock.id);
 				} else {
-					throw new ErrorConflict(`Cannot acquire exclusive lock because there is an active sync lock for client: ${syncLock.clientType} #${syncLock.clientId}`, 'hasSyncLock');
+					throw new ErrorConflict(`Cannot acquire exclusive lock because there is an active sync lock for client: ${syncLock.clientType} #${syncLock.clientId}`, ErrorCode.HasSyncLock);
 				}
 			}
 

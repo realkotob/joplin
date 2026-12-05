@@ -2,8 +2,10 @@ import { knex, Knex } from 'knex';
 import { DatabaseConfig, DatabaseConfigClient } from './utils/types';
 import * as pathUtils from 'path';
 import time from '@joplin/lib/time';
-import Logger from '@joplin/lib/Logger';
+import Logger from '@joplin/utils/Logger';
 import { databaseSchema } from './services/database/types';
+import { compareVersions } from 'compare-versions';
+import { copyFile } from 'fs-extra';
 
 // Make sure bigInteger values are numbers and not strings
 //
@@ -11,16 +13,16 @@ import { databaseSchema } from './services/database/types';
 //
 // In our case, all bigInteger are timestamps, which JavaScript can handle
 // fine as numbers.
-require('pg').types.setTypeParser(20, function(val: any) {
+require('pg').types.setTypeParser(20, (val: string) => {
 	return parseInt(val, 10);
 });
 
 // Also need this to get integers for count() queries.
 // https://knexjs.org/#Builder-count
 declare module 'knex/types/result' {
-    interface Registry {
-        Count: number;
-    }
+	interface Registry {
+		Count: number;
+	}
 }
 
 const logger = Logger.create('db');
@@ -34,7 +36,6 @@ const migrationDir = `${__dirname}/migrations`;
 export const sqliteDefaultDir = pathUtils.dirname(__dirname);
 
 export const defaultAdminEmail = 'admin@localhost';
-export const defaultAdminPassword = 'admin';
 
 export type DbConnection = Knex;
 
@@ -45,23 +46,32 @@ export interface DbConfigConnection {
 	database?: string;
 	filename?: string;
 	password?: string;
+	connectionString?: string;
 }
 
 export interface QueryContext {
 	uniqueConstraintErrorLoggingDisabled?: boolean;
+	noSuchTableErrorLoggingDisabled?: boolean;
+}
+
+// See https://knexjs.org/guide/#pool
+interface KnexPoolConfig {
+	min: number;
+	max: number;
 }
 
 export interface KnexDatabaseConfig {
 	client: string;
 	connection: DbConfigConnection;
+	pool: KnexPoolConfig;
 	useNullAsDefault?: boolean;
 	asyncStackTraces?: boolean;
 }
 
 export interface ConnectionCheckResult {
 	isCreated: boolean;
-	error: any;
-	latestMigration: any;
+	error: Error | null;
+	latestMigration: { name: string } | null;
 	connection: DbConnection;
 }
 
@@ -72,33 +82,45 @@ export interface Migration {
 
 export function makeKnexConfig(dbConfig: DatabaseConfig): KnexDatabaseConfig {
 	const connection: DbConfigConnection = {};
+	let pool: KnexPoolConfig|undefined = undefined;
 
 	if (dbConfig.client === 'sqlite3') {
 		connection.filename = dbConfig.name;
 	} else {
-		connection.database = dbConfig.name;
-		connection.host = dbConfig.host;
-		connection.port = dbConfig.port;
-		connection.user = dbConfig.user;
-		connection.password = dbConfig.password;
+		if (dbConfig.connectionString) {
+			connection.connectionString = dbConfig.connectionString;
+		} else {
+			connection.database = dbConfig.name;
+			connection.host = dbConfig.host;
+			connection.port = dbConfig.port;
+			connection.user = dbConfig.user;
+			connection.password = dbConfig.password;
+		}
+
+		// Only change the pooling setting for non-sqlite3 connections:
+		// Knex has a different default configuration for SQLite3 that seems to be
+		// a workaround for a connection-related issue.
+		// See https://knexjs.org/guide/#pool
+		pool = { min: 0, max: dbConfig.maxConnections };
 	}
 
 	return {
 		client: dbConfig.client,
 		useNullAsDefault: dbConfig.client === 'sqlite3',
 		asyncStackTraces: dbConfig.asyncStackTraces,
+		pool,
 		connection,
 	};
 }
 
-export async function waitForConnection(dbConfig: DatabaseConfig): Promise<ConnectionCheckResult> {
+export async function waitForConnection(masterConfig: DatabaseConfig): Promise<ConnectionCheckResult> {
 	const timeout = 30000;
 	const startTime = Date.now();
 	let lastError = { message: '' };
 
 	while (true) {
 		try {
-			const connection = await connectDb(dbConfig);
+			const connection = await connectDb(masterConfig);
 			const check = await connectionCheck(connection);
 			if (check.error) throw check.error;
 			return check;
@@ -132,15 +154,21 @@ export const isSqlite = (db: DbConnection) => {
 	return clientType(db) === DatabaseConfigClient.SQLite;
 };
 
+export const getEmptyIp = (db: DbConnection): string | null => {
+	// PostgreSQL uses inet type which doesn't accept empty strings, only null or valid IPs
+	// SQLite uses string type with NOT NULL constraint, so we use empty strings
+	return isPostgres(db) ? null : '';
+};
+
 export const setCollateC = async (db: DbConnection, tableName: string, columnName: string): Promise<void> => {
 	if (!isPostgres(db)) return;
 	await db.raw(`ALTER TABLE ${tableName} ALTER COLUMN ${columnName} SET DATA TYPE character varying(32) COLLATE "C"`);
 };
 
-function makeSlowQueryHandler(duration: number, connection: any, sql: string, bindings: any[]) {
+function makeSlowQueryHandler(duration: number, connection: DbConnection, sql: string, bindings: unknown[]) {
 	return setTimeout(() => {
 		try {
-			logger.warn(`Slow query (${duration}ms+):`, connection.raw(sql, bindings).toString());
+			logger.warn(`Slow query (${duration}ms+):`, connection.raw(sql, bindings as readonly Knex.RawBinding[]).toString());
 		} catch (error) {
 			logger.error('Could not log slow query', { sql, bindings }, error);
 		}
@@ -149,11 +177,11 @@ function makeSlowQueryHandler(duration: number, connection: any, sql: string, bi
 
 export function setupSlowQueryLog(connection: DbConnection, slowQueryLogMinDuration: number) {
 	interface QueryInfo {
-		timeoutId: any;
+		timeoutId: ReturnType<typeof setTimeout>;
 		startTime: number;
 	}
 
-	const queryInfos: Record<any, QueryInfo> = {};
+	const queryInfos: Record<string, QueryInfo> = {};
 
 	// These queries do not return a response, so "query-response" is not
 	// called.
@@ -189,8 +217,8 @@ export function setupSlowQueryLog(connection: DbConnection, slowQueryLogMinDurat
 	});
 }
 
-const filterBindings = (bindings: any[]): Record<string, any> => {
-	const output: Record<string, any> = {};
+const filterBindings = (bindings: unknown[]): Record<string, unknown> => {
+	const output: Record<string, unknown> = {};
 
 	for (let i = 0; i < bindings.length; i++) {
 		let value = bindings[i];
@@ -207,9 +235,11 @@ interface KnexQueryErrorResponse {
 }
 
 interface KnexQueryErrorData {
-	bindings: any[];
+	bindings: unknown[];
 	queryContext: QueryContext;
 }
+
+const dbConnectionConfigs_: Map<DbConnection, DatabaseConfig> = new Map();
 
 export async function connectDb(dbConfig: DatabaseConfig): Promise<DbConnection> {
 	const connection = knex(makeKnexConfig(dbConfig));
@@ -227,6 +257,10 @@ export async function connectDb(dbConfig: DatabaseConfig): Promise<DbConnection>
 			if (data.queryContext.uniqueConstraintErrorLoggingDisabled && isUniqueConstraintError(response)) {
 				return;
 			}
+
+			if (data.queryContext.noSuchTableErrorLoggingDisabled && isNoSuchTableError(response)) {
+				return;
+			}
 		}
 
 		const msg: string[] = [];
@@ -235,14 +269,74 @@ export async function connectDb(dbConfig: DatabaseConfig): Promise<DbConnection>
 		logger.error(...msg);
 	});
 
+	dbConnectionConfigs_.set(connection, dbConfig);
+
 	return connection;
 }
+
+export const reconnectDb = async (db: DbConnection) => {
+	const dbConfig = dbConnectionConfigs_.get(db);
+
+	await disconnectDb(db);
+
+	await db.initialize(makeKnexConfig(dbConfig));
+};
 
 export async function disconnectDb(db: DbConnection) {
 	await db.destroy();
 }
 
+// This is used in tests to simulate replication in a controlled way. It allows testing how the
+// server behaves when part of the data is stale.
+export const sqliteSyncSlave = async (master: DbConnection, slave: DbConnection) => {
+	const masterConfig = dbConnectionConfigs_.get(master);
+	const slaveConfig = dbConnectionConfigs_.get(slave);
+	await disconnectDb(master);
+	await disconnectDb(slave);
+	await copyFile(masterConfig.name, slaveConfig.name);
+	await reconnectDb(master);
+	await reconnectDb(slave);
+};
+
+// This can be used to fix migration names, once the migration has already been deployed.
+// Incorrectly named migrations may end up being applied in the wrong order.
+const fixMigrationNames = async (db: DbConnection) => {
+	try {
+		// By default, Knex logs 'no such table' errors, even if caught by the try/catch block.
+		// See https://github.com/laurent22/joplin/pull/14401 for details.
+		const context: QueryContext = { noSuchTableErrorLoggingDisabled: true };
+		await db('knex_migrations')
+			.queryContext(context)
+			.update({ name: '20250404091200_user_auth_code.js' })
+			.where('name', '=', '202504040912000_user_auth_code.js');
+	} catch (error) {
+		if (isNoSuchTableError(error)) return;
+		throw error;
+	}
+};
+
+// Knex acquires a row in `knex_migrations_lock` before running migrations and releases it
+// after. Because the lock is committed outside the migration transaction, a server crash
+// mid-migration leaves the lock held, which then blocks every subsequent restart. Joplin
+// Server is single-instance per database, so it is always safe to clear the lock before
+// running migrations.
+const forceUnlockMigrations = async (db: DbConnection) => {
+	try {
+		await db.migrate.forceFreeMigrationsLock();
+	} catch (error) {
+		if (isNoSuchTableError(error)) return;
+		throw error;
+	}
+};
+
+const beforeMigrate = async (db: DbConnection) => {
+	await fixMigrationNames(db);
+	await forceUnlockMigrations(db);
+};
+
 export async function migrateLatest(db: DbConnection, disableTransactions = false) {
+	await beforeMigrate(db);
+
 	await db.migrate.latest({
 		directory: migrationDir,
 		disableTransactions,
@@ -250,6 +344,8 @@ export async function migrateLatest(db: DbConnection, disableTransactions = fals
 }
 
 export async function migrateUp(db: DbConnection, disableTransactions = false) {
+	await beforeMigrate(db);
+
 	await db.migrate.up({
 		directory: migrationDir,
 		disableTransactions,
@@ -257,6 +353,8 @@ export async function migrateUp(db: DbConnection, disableTransactions = false) {
 }
 
 export async function migrateDown(db: DbConnection, disableTransactions = false) {
+	await beforeMigrate(db);
+
 	await db.migrate.down({
 		directory: migrationDir,
 		disableTransactions,
@@ -264,13 +362,17 @@ export async function migrateDown(db: DbConnection, disableTransactions = false)
 }
 
 export async function migrateUnlock(db: DbConnection) {
+	await fixMigrationNames(db);
+
 	await db.migrate.forceFreeMigrationsLock();
 }
 
-export async function migrateList(db: DbConnection, asString: boolean = true) {
-	const migrations: any = await db.migrate.list({
+export async function migrateList(db: DbConnection, asString = true) {
+	await fixMigrationNames(db);
+
+	const migrations = await db.migrate.list({
 		directory: migrationDir,
-	});
+	}) as [(string | { file: string })[], (string | { name?: string; file?: string })[]];
 
 	// The migration array has a rather inconsistent format:
 	//
@@ -290,10 +392,16 @@ export async function migrateList(db: DbConnection, asString: boolean = true) {
 	//   ]
 	// ]
 
-	const formatName = (migrationInfo: any) => {
-		const name = migrationInfo.file ? migrationInfo.file : migrationInfo;
+	type MigrationInfo = string | { name?: string; file?: string };
 
-		const s = name.split('.');
+	const getMigrationName = (migrationInfo: MigrationInfo): string => {
+		if (typeof migrationInfo === 'object' && migrationInfo.name) return migrationInfo.name;
+		if (typeof migrationInfo === 'object' && migrationInfo.file) return migrationInfo.file;
+		return migrationInfo as string;
+	};
+
+	const formatName = (migrationInfo: MigrationInfo) => {
+		const s = getMigrationName(migrationInfo).split('.');
 		s.pop();
 		return s.join('.');
 	};
@@ -322,6 +430,11 @@ export async function migrateList(db: DbConnection, asString: boolean = true) {
 
 	return output.map(l => `${l.done ? '✓' : '✗'} ${l.name}`).join('\n');
 }
+
+export const needsMigration = async (db: DbConnection) => {
+	const list = await migrateList(db, false) as Migration[];
+	return !!list.find(m => !m.done);
+};
 
 export async function nextMigration(db: DbConnection): Promise<string> {
 	const list = await migrateList(db, false) as Migration[];
@@ -355,8 +468,10 @@ export async function dropTables(db: DbConnection): Promise<void> {
 	}
 }
 
-export async function truncateTables(db: DbConnection): Promise<void> {
+export async function truncateTables(db: DbConnection, includedTables: string[] = []): Promise<void> {
 	for (const tableName of allTableNames()) {
+		if (includedTables.length && !includedTables.includes(tableName)) continue;
+
 		try {
 			await db(tableName).truncate();
 		} catch (error) {
@@ -366,7 +481,7 @@ export async function truncateTables(db: DbConnection): Promise<void> {
 	}
 }
 
-function isNoSuchTableError(error: any): boolean {
+function isNoSuchTableError(error: { code?: string; message?: string } | null | undefined): boolean {
 	if (error) {
 		// Postgres error: 42P01: undefined_table
 		if (error.code === '42P01') return true;
@@ -378,7 +493,7 @@ function isNoSuchTableError(error: any): boolean {
 	return false;
 }
 
-export function isUniqueConstraintError(error: any): boolean {
+export function isUniqueConstraintError(error: { code?: string; message?: string } | null | undefined): boolean {
 	if (error) {
 		// Postgres error: 23505: unique_violation
 		if (error.code === '23505') return true;
@@ -390,9 +505,35 @@ export function isUniqueConstraintError(error: any): boolean {
 	return false;
 }
 
+const parsePostgresVersionString = (versionString: string) => {
+	// PostgreSQL 16.1 (Debian 16.1-1.pgdg120+1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 12.2.0-14) 12.2.0, 64-bit
+	const matches = versionString.match(/PostgreSQL ([0-9.]+)/);
+	if (!matches || matches.length !== 2) throw new Error(`Cannot parse Postgres version string: ${versionString}`);
+	return matches[1];
+};
+
+export const versionCheck = async (db: DbConnection) => {
+	if (isPostgres(db)) {
+		// We only support Postgres v12+
+		// https://github.com/laurent22/joplin/issues/9695
+		// https://www.postgresql.org/docs/current/rules-materializedviews.html
+		const minPostgresVersion = '12.0';
+		const result = await db.select(db.raw('version()')).first();
+		if (result && result.version) {
+			const version = parsePostgresVersionString(result.version);
+			if (compareVersions(version, minPostgresVersion) < 0) throw new Error(`Postgres version not supported: ${result.version}. Min required version is: ${minPostgresVersion}`);
+		} else {
+			throw new Error(`Could not fetch Postgres version info. Got: ${JSON.stringify(result)}`);
+		}
+	} else {
+		// Not implemented
+	}
+};
+
 export async function latestMigration(db: DbConnection): Promise<Migration | null> {
 	try {
-		const result = await db('knex_migrations').select('name').orderBy('id', 'desc').first();
+		const context: QueryContext = { noSuchTableErrorLoggingDisabled: true };
+		const result = await db('knex_migrations').queryContext(context).select('name').orderBy('id', 'desc').first();
 		return { name: result.name, done: true };
 	} catch (error) {
 		// If the database has never been initialized, we return null, so

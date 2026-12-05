@@ -1,13 +1,14 @@
+import { type RefObject } from 'react';
 import shim from '../shim';
 const { useCallback, useEffect, useState } = shim.react();
 import useEventListener from './useEventListener';
 
 interface Size {
-  width: number;
-  height: number;
+	width: number;
+	height: number;
 }
 
-function useElementSize(elementRef: any): Size {
+function useElementSize(elementRef: RefObject<HTMLElement>): Size {
 	const [size, setSize] = useState({
 		width: 0,
 		height: 0,
@@ -27,7 +28,7 @@ function useElementSize(elementRef: any): Size {
 	// Initial size on mount
 	useEffect(() => {
 		updateSize();
-		// eslint-disable-next-line react-hooks/exhaustive-deps
+		// eslint-disable-next-line @seiyab/react-hooks/exhaustive-deps -- Old code before rule was applied
 	}, []);
 
 	useEventListener('resize', updateSize);

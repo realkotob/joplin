@@ -1,26 +1,32 @@
 import * as React from 'react';
+import { Dispatch } from 'redux';
 import { useState, useCallback, useEffect, useRef } from 'react';
 import SearchInput from '../lib/SearchInput/SearchInput';
 import Setting from '@joplin/lib/models/Setting';
 import { stateUtils } from '@joplin/lib/reducer';
 import BaseModel from '@joplin/lib/BaseModel';
 import uuid from '@joplin/lib/uuid';
-const { connect } = require('react-redux');
+import { connect } from 'react-redux';
 import Note from '@joplin/lib/models/Note';
+import { AppState } from '../../app.reducer';
+import { blur, focus } from '@joplin/lib/utils/focusHandler';
 const debounce = require('debounce');
-const styled = require('styled-components').default;
+import styled from 'styled-components';
 
 export const Root = styled.div`
 	position: relative;
 	display: flex;
 	width: 100%;
+	min-width: 30px;
 `;
 
 interface Props {
-	inputRef?: any;
+	inputRef?: React.MutableRefObject<HTMLInputElement | null>;
 	notesParentType: string;
-	dispatch?: Function;
+	dispatch?: Dispatch;
 	selectedNoteId: string;
+	isFocused?: boolean;
+	globalQuery?: string;
 }
 
 function SearchBar(props: Props) {
@@ -29,7 +35,7 @@ function SearchBar(props: Props) {
 	const searchId = useRef(uuid.create());
 
 	useEffect(() => {
-		function search(searchId: string, query: string, dispatch: Function) {
+		function search(searchId: string, query: string, dispatch: Dispatch) {
 			dispatch({
 				type: 'SEARCH_UPDATE',
 				search: {
@@ -52,6 +58,7 @@ function SearchBar(props: Props) {
 		return () => {
 			debouncedSearch.clear();
 		};
+		// eslint-disable-next-line @seiyab/react-hooks/exhaustive-deps -- Old code before rule was applied
 	}, [query, searchStarted]);
 
 	const onExitSearch = useCallback(async (navigateAway = true) => {
@@ -77,9 +84,10 @@ function SearchBar(props: Props) {
 				}
 			}
 		}
+		// eslint-disable-next-line @seiyab/react-hooks/exhaustive-deps -- Old code before rule was applied
 	}, [props.selectedNoteId]);
 
-	function onChange(event: any) {
+	function onChange(event: { value: string }) {
 		if (event.value.length === 0) {
 			// Revert to previous state if query string becomes empty
 			void onExitSearch();
@@ -108,22 +116,64 @@ function SearchBar(props: Props) {
 		}, 300);
 	}
 
-	const onKeyDown = useCallback((event: any) => {
+	const onKeyDown = useCallback((event: React.KeyboardEvent) => {
 		if (event.key === 'Escape') {
-			if (document.activeElement) (document.activeElement as any).blur();
+			if (document.activeElement) blur('SearchBar::onKeyDown', document.activeElement as HTMLElement);
 			void onExitSearch();
 		}
 	}, [onExitSearch]);
 
 	const onSearchButtonClick = useCallback(() => {
-		void onExitSearch();
-	}, [onExitSearch]);
+		if (props.isFocused || searchStarted) {
+			void onExitSearch();
+		} else {
+			setSearchStarted(true);
+			focus('SearchBar::onSearchButtonClick', props.inputRef.current);
+			props.dispatch({
+				type: 'FOCUS_SET',
+				field: 'globalSearch',
+			});
+		}
+		// eslint-disable-next-line @seiyab/react-hooks/exhaustive-deps -- Old code before rule was applied
+	}, [onExitSearch, props.isFocused, searchStarted]);
 
 	useEffect(() => {
 		if (props.notesParentType !== 'Search') {
 			void onExitSearch(false);
 		}
 	}, [props.notesParentType, onExitSearch]);
+
+	// When the searchbar is remounted, exit the search if it was previously open
+	// or else other buttons stay hidden (e.g. when opening Layout Editor and closing it)
+	// https://github.com/laurent22/joplin/issues/5953
+	useEffect(() => {
+		if (props.notesParentType === 'Search' || props.isFocused) {
+			if (props.isFocused) {
+				props.dispatch({
+					type: 'FOCUS_CLEAR',
+					field: 'globalSearch',
+				});
+			}
+			void onExitSearch(true);
+		}
+		// eslint-disable-next-line @seiyab/react-hooks/exhaustive-deps -- Old code before rule was applied
+	}, []);
+
+	// if the globalQuery is not undefined and is not equal to the current value of query changes the query to global query. Else the current query remains the same.
+	// used  setQuery((previousQuery)=>{}) to prevent linter error asking to have [query] in the dependency array, since this useEffect would then run every time the query is changed
+	useEffect(() => {
+		if (props.globalQuery !== undefined) {
+			setQuery((previousQuery) => {
+				if (props.globalQuery !== previousQuery) {
+					if (props.globalQuery.length > 0) {
+						setSearchStarted(true);
+					}
+					return props.globalQuery;
+				}
+				return previousQuery;
+			});
+		}
+	}, [props.globalQuery]);
 
 	return (
 		<Root className="search-bar">
@@ -136,15 +186,32 @@ function SearchBar(props: Props) {
 				onKeyDown={onKeyDown}
 				onSearchButtonClick={onSearchButtonClick}
 				searchStarted={searchStarted}
+				aria-controls='notes-list'
 			/>
 		</Root>
 	);
 }
 
-const mapStateToProps = (state: any) => {
+interface OwnProps {
+	windowId: string;
+}
+
+const mapStateToProps = (state: AppState, ownProps: OwnProps) => {
+	const windowState = stateUtils.windowStateById(state, ownProps.windowId);
+
+	let globalQuery = '';
+	if (windowState.notesParentType === 'Search' && windowState.selectedSearchId) {
+		const activeSearch = state.searches.find((s: { id: string; query_pattern: string }) => s.id === windowState.selectedSearchId);
+		if (activeSearch && activeSearch.query_pattern) {
+			globalQuery = activeSearch.query_pattern;
+		}
+	}
+
 	return {
-		notesParentType: state.notesParentType,
-		selectedNoteId: stateUtils.selectedNoteId(state),
+		notesParentType: windowState.notesParentType,
+		selectedNoteId: stateUtils.selectedNoteId(windowState),
+		isFocused: state.focusedField === 'globalSearch',
+		globalQuery: globalQuery,
 	};
 };
 

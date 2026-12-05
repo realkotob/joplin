@@ -1,18 +1,24 @@
 import Setting from '../../models/Setting';
 import { allNotesFolders, remoteNotesAndFolders, localNotesFoldersSameAsRemote } from '../../testing/test-utils-synchronizer';
-import { syncTargetName, afterAllCleanUp, synchronizerStart, setupDatabaseAndSynchronizer, synchronizer, sleep, switchClient, syncTargetId, fileApi } from '../../testing/test-utils';
+import { syncTargetName, afterAllCleanUp, synchronizerStart, setupDatabaseAndSynchronizer, synchronizer, sleep, switchClient, syncTargetId, fileApi, expectThrow, createNoteAndResource, withWarningSilenced, currentClientId } from '../../testing/test-utils';
 import Folder from '../../models/Folder';
 import Note from '../../models/Note';
 import BaseItem from '../../models/BaseItem';
-const WelcomeUtils = require('../../WelcomeUtils');
+import WelcomeUtils, { WelcomeAssetPlatform } from '../../WelcomeUtils';
+import { NoteEntity } from '../database/types';
+import { fetchSyncInfo, localSyncInfo, saveLocalSyncInfo, setAppMinVersion, uploadSyncInfo } from './syncInfoUtils';
+import { ErrorCode } from '../../errors';
+import Resource from '../../models/Resource';
+import { exists } from 'fs-extra';
+import { Month, msleep } from '@joplin/utils/time';
 
-describe('Synchronizer.basics', function() {
+describe('Synchronizer.basics', () => {
 
-	beforeEach(async (done) => {
+	beforeEach(async () => {
 		await setupDatabaseAndSynchronizer(1);
 		await setupDatabaseAndSynchronizer(2);
 		await switchClient(1);
-		done();
+		synchronizer().testingHooks_ = [];
 	});
 
 	afterAll(async () => {
@@ -64,6 +70,9 @@ describe('Synchronizer.basics', function() {
 
 		await switchClient(2);
 
+		const dispatchC2 = jest.fn();
+		synchronizer(2).dispatch = dispatchC2;
+
 		await synchronizerStart();
 
 		await sleep(0.1);
@@ -75,9 +84,22 @@ describe('Synchronizer.basics', function() {
 
 		await synchronizerStart();
 
+		expect(dispatchC2).not.toHaveBeenCalledWith({
+			type: 'EDITOR_NOTE_NEEDS_RELOAD',
+			noteId: note1.id,
+		});
+
 		await switchClient(1);
 
+		const dispatchC1 = jest.fn();
+		synchronizer(1).dispatch = dispatchC1;
+
 		await synchronizerStart();
+
+		expect(dispatchC1).toHaveBeenCalledWith({
+			type: 'EDITOR_NOTE_NEEDS_RELOAD',
+			noteId: note1.id,
+		});
 
 		const all = await allNotesFolders();
 
@@ -100,11 +122,65 @@ describe('Synchronizer.basics', function() {
 		await synchronizerStart();
 
 		const remotes = await remoteNotesAndFolders();
-		expect(remotes.length).toBe(1);
+		expect(remotes).toHaveLength(1);
 		expect(remotes[0].id).toBe(folder1.id);
 
 		const deletedItems = await BaseItem.deletedItems(syncTargetId());
 		expect(deletedItems.length).toBe(0);
+	}));
+
+	it('should delete multiple remote notes', (async () => {
+		const folder1 = await Folder.save({ title: 'folder1' });
+		const count = 25;
+
+		const notes = [];
+		for (let i = 0; i < count; i++) {
+			notes.push(await Note.save({ title: 'test', parent_id: folder1.id }));
+		}
+		await synchronizerStart();
+		await switchClient(2);
+		await synchronizerStart();
+
+		await sleep(0.1);
+
+		await Note.batchDelete(notes.map(n => n.id));
+
+		await synchronizerStart();
+
+		const remotes = await remoteNotesAndFolders();
+		expect(remotes).toMatchObject([{ id: folder1.id }]);
+
+		const deletedItems = await BaseItem.deletedItems(syncTargetId());
+		expect(deletedItems.length).toBe(0);
+	}));
+
+	it('should delete a remote resource', (async () => {
+		const folder1 = await Folder.save({ title: 'folder1' });
+		const { resource } = await createNoteAndResource({ parentId: folder1.id });
+
+		const expectResourceExists = async (expected: boolean) => {
+			expect(!!await Resource.load(resource.id)).toBe(expected);
+			const resourcePath = Resource.fullPath(resource);
+			expect(await exists(resourcePath)).toBe(expected);
+		};
+
+		await expectResourceExists(true);
+
+		await synchronizerStart();
+		await switchClient(2);
+		await synchronizerStart();
+
+		await sleep(0.1);
+
+		await Resource.delete(resource.id);
+
+		await synchronizerStart();
+		await expectResourceExists(false);
+
+		await switchClient(1);
+
+		await synchronizerStart();
+		await expectResourceExists(false);
 	}));
 
 	it('should not created deleted_items entries for items deleted via sync', (async () => {
@@ -261,6 +337,84 @@ describe('Synchronizer.basics', function() {
 		expect(disabledItems.length).toBe(1);
 	}));
 
+	it('should check that an item\'s metadata ID and filename ID match', async () => {
+		await switchClient(1);
+		const note1 = await Note.save({ title: 'note 1', body: 'Test 1!' });
+		const note2 = await Note.save({ title: 'note 2', body: 'Test 2!' });
+
+		await synchronizerStart();
+		await switchClient(2);
+		await synchronizerStart();
+
+		expect(await Note.load(note1.id)).toMatchObject({ body: 'Test 1!' });
+
+		await msleep(1);
+
+		const serializedItemWithNote1Id = await Note.serialize({
+			...note1,
+			body: 'Overwritten!',
+			updated_time: Date.now(),
+		});
+		await fileApi().put(`${note2.id}.md`, serializedItemWithNote1Id);
+
+		// Created after the invalid item, so that it comes later in the delta
+		await msleep(1);
+		await switchClient(1);
+		const note3 = await Note.save({ title: 'note 3', body: 'Test 3!' });
+		await withWarningSilenced(/has invalid content/, () => synchronizerStart());
+		await switchClient(2);
+
+		// Note 2 should not overwrite note 1 (despite having note 1's ID):
+		await withWarningSilenced(
+			/Item at "\w{32}\.md" has invalid content\. Expected ID "\w{32}"/,
+			() => synchronizerStart(),
+			{ requireWarning: true },
+		);
+		expect(await Note.load(note1.id)).toMatchObject({ body: 'Test 1!' });
+
+		// The invalid item should be skipped, rather than preventing other items from syncing
+		expect(await Note.load(note3.id)).toMatchObject({ body: 'Test 3!' });
+	});
+
+	it('should handle items that are read-only on the sync target', (async () => {
+		const folder = await Folder.save({ title: 'folder' });
+		const note = await Note.save({ title: 'un', is_todo: 1, parent_id: folder.id });
+		const noteId = note.id;
+		await synchronizerStart();
+		await Note.save({ id: noteId, title: 'un mod' });
+		synchronizer().testingHooks_ = ['itemIsReadOnly'];
+		await synchronizerStart();
+		synchronizer().testingHooks_ = [];
+
+		const noteReload = await Note.load(note.id);
+		expect(noteReload.title).toBe(note.title);
+
+		const conflictNote: NoteEntity = (await Note.all()).find((n: NoteEntity) => !!n.is_conflict);
+		expect(conflictNote).toBeTruthy();
+		expect(conflictNote.title).toBe('un mod');
+		expect(conflictNote.id).not.toBe(note.id);
+	}));
+
+	it('should revert local changes to read-only folders', (async () => {
+		const folder = await Folder.save({ title: 'folder' });
+		await synchronizerStart();
+		await Folder.save({
+			id: folder.id,
+			title: 'folder (changed)',
+			share_id: 'some-incorrect-share-id',
+		});
+		synchronizer().testingHooks_ = ['itemIsReadOnly'];
+		await synchronizerStart();
+		synchronizer().testingHooks_ = [];
+
+		const reloadedFolder = await Folder.load(folder.id);
+		expect(reloadedFolder.title).toBe('folder');
+		expect(reloadedFolder.share_id).toBe('');
+
+		// Should not have created a conflict
+		expect(await Folder.all()).toHaveLength(1);
+	}));
+
 	it('should allow duplicate folder titles', (async () => {
 		await Folder.save({ title: 'folder' });
 
@@ -277,7 +431,7 @@ describe('Synchronizer.basics', function() {
 
 		const localF2 = await Folder.load(remoteF2.id);
 
-		expect(localF2.title == remoteF2.title).toBe(true);
+		expect(localF2.title === remoteF2.title).toBe(true);
 
 		// Then that folder that has been renamed locally should be set in such a way
 		// that synchronizing it applies the title change remotely, and that new title
@@ -292,7 +446,7 @@ describe('Synchronizer.basics', function() {
 
 		remoteF2 = await Folder.load(remoteF2.id);
 
-		expect(remoteF2.title == localF2.title).toBe(true);
+		expect(remoteF2.title === localF2.title).toBe(true);
 	}));
 
 	it('should create remote items with UTF-8 content', (async () => {
@@ -333,12 +487,12 @@ describe('Synchronizer.basics', function() {
 	it('should create a new Welcome notebook on each client', (async () => {
 		// Create the Welcome items on two separate clients
 
-		await WelcomeUtils.createWelcomeItems();
+		await WelcomeUtils.createWelcomeItems('en_GB', WelcomeAssetPlatform.Cli);
 		await synchronizerStart();
 
 		await switchClient(2);
 
-		await WelcomeUtils.createWelcomeItems();
+		await WelcomeUtils.createWelcomeItems('en_GB', WelcomeAssetPlatform.Cli);
 		const beforeFolderCount = (await Folder.all()).length;
 		const beforeNoteCount = (await Note.all()).length;
 		expect(beforeFolderCount === 1).toBe(true);
@@ -439,4 +593,97 @@ describe('Synchronizer.basics', function() {
 		expect(remotes.find(r => r.path === `${note.id}.md`)).toBeTruthy();
 	}));
 
+	it('should throw an error if the app version is not compatible with the sync target info', (async () => {
+		await synchronizerStart();
+
+		const remoteInfo = await fetchSyncInfo(synchronizer().api());
+
+		remoteInfo.appMinVersion = '100.0.0';
+		await uploadSyncInfo(synchronizer().api(), remoteInfo);
+
+		await expectThrow(async () => synchronizerStart(1, {
+			throwOnError: true,
+		}), ErrorCode.MustUpgradeApp);
+	}));
+
+	it('should update the remote appMinVersion when synchronising', (async () => {
+		await synchronizerStart();
+
+		const remoteInfoBefore = await fetchSyncInfo(synchronizer().api());
+
+		// Simulates upgrading the client
+		const { reset } = setAppMinVersion('100.0.0');
+		try {
+			await synchronizerStart();
+
+			// Then after sync, appMinVersion should be the same as that client version
+			const remoteInfoAfter = await fetchSyncInfo(synchronizer().api());
+
+			expect(remoteInfoBefore.appMinVersion).toBe('3.7.0');
+			expect(remoteInfoAfter.appMinVersion).toBe('100.0.0');
+
+			// Now simulates synchronising with an older client version. In that case, it should not be
+			// allowed and the remote info.json should not change.
+			setAppMinVersion('80.0.0');
+			await expectThrow(async () => synchronizerStart(1, { throwOnError: true }), ErrorCode.MustUpgradeApp);
+
+			expect((await fetchSyncInfo(synchronizer().api())).appMinVersion).toBe('100.0.0');
+		} finally {
+			reset();
+		}
+	}));
+
+	it('should update the last-seen local/remote info', async () => {
+		await synchronizerStart();
+		const remoteInfo = await fetchSyncInfo(synchronizer().api());
+		expect(Setting.value('sync.lastLocalSyncInfo')).toBe(localSyncInfo().serialize());
+		expect(Setting.value('sync.lastRemoteSyncInfo')).toBe(remoteInfo.serialize());
+
+		// After a change to the remote info, the last local and last remote values should also be updated:
+		remoteInfo.revisionServiceTtlDays = 63;
+		await uploadSyncInfo(synchronizer().api(), remoteInfo);
+
+		await synchronizerStart();
+		const newRemoteInfo = await fetchSyncInfo(synchronizer().api());
+		const newLocalInfo = localSyncInfo();
+		expect(Setting.value('sync.lastLocalSyncInfo')).toBe(newLocalInfo.serialize());
+		expect(Setting.value('sync.lastRemoteSyncInfo')).toBe(newRemoteInfo.serialize());
+	});
+
+	it('should not re-upload unchanged info.json keys with far-future timestamps when reset on the sync target', async () => {
+		const setRemoteRevisionServiceTtl = async (ttl: number, timestamp: number) => {
+			const remoteInfo = await fetchSyncInfo(synchronizer().api());
+			remoteInfo.revisionServiceTtlDays = ttl;
+			remoteInfo.setKeyTimestamp('revisionServiceTtlDays', timestamp);
+			await uploadSyncInfo(synchronizer().api(), remoteInfo);
+		};
+		const syncBothClients = async () => {
+			// Use switchClient(i) + synchronizerStart rather than synchronizerStart(i) so that
+			// the correct localSyncInfo is used:
+			const initialClient = currentClientId();
+			await synchronizerStart();
+
+			await switchClient(initialClient === 1 ? 2 : 1);
+			await synchronizerStart();
+
+			await switchClient(initialClient);
+		};
+
+		await syncBothClients();
+		await setRemoteRevisionServiceTtl(123, Date.now() + Month);
+
+		await syncBothClients();
+		expect(localSyncInfo().revisionServiceTtlDays).toBe(123);
+
+		const localInfo = localSyncInfo();
+		localInfo.revisionServiceTtlDays = 3;
+		expect(localInfo.keyTimestamp('revisionServiceTtlDays')).toBeLessThan(Date.now() + Month);
+		saveLocalSyncInfo(localInfo);
+
+		await withWarningSilenced(/Overriding future-timestamped key with changed (local|remote) value/, async () => {
+			await syncBothClients();
+		});
+
+		expect((await fetchSyncInfo(synchronizer().api())).revisionServiceTtlDays).toBe(3);
+	});
 });

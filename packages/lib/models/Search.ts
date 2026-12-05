@@ -3,18 +3,17 @@
 import BaseModel from '../BaseModel';
 
 export default class Search extends BaseModel {
-	static tableName(): string {
+	public static tableName(): string {
 		throw new Error('Not using database');
 	}
 
-	static modelType() {
+	public static modelType() {
 		return BaseModel.TYPE_SEARCH;
 	}
 
-	static keywords(query: string) {
-		let output: any = query.trim();
-		output = output.split(/[\s\t\n]+/);
-		output = output.filter((o: any) => !!o);
-		return output;
+	public static keywords(query: string): string[] {
+		const trimmed = query.trim();
+		const output = trimmed.split(/[\s\t\n]+/);
+		return output.filter((o: string) => !!o);
 	}
 }

@@ -1,16 +1,18 @@
+/* eslint-disable no-console */
+
 import * as fs from 'fs-extra';
 
 require('source-map-support').install();
 
-const { stringify } = require('query-string');
+import { stringify } from 'query-string';
 
-const execCommand = function(command: string, returnStdErr: boolean = false): Promise<string> {
+const execCommand = function(command: string, returnStdErr = false): Promise<string> {
 	const exec = require('child_process').exec;
 
 	return new Promise((resolve, reject) => {
-		exec(command, (error: any, stdout: any, stderr: any) => {
+		exec(command, (error: (Error & { signal?: string }) | null, stdout: string, stderr: string) => {
 			if (error) {
-				if (error.signal == 'SIGTERM') {
+				if (error.signal === 'SIGTERM') {
 					resolve('Process was killed');
 				} else {
 					reject(error);
@@ -26,20 +28,21 @@ const execCommand = function(command: string, returnStdErr: boolean = false): Pr
 };
 
 async function sleep(seconds: number) {
-	return new Promise((resolve: Function) => {
+	return new Promise<void>((resolve) => {
 		setTimeout(() => {
 			resolve();
 		}, seconds * 1000);
 	});
 }
 
-async function curl(method: string, path: string, query: object = null, body: any = null, headers: any = null, formFields: string[] = null, options: any = {}): Promise<any> {
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- The curl wrapper returns a heterogeneous parsed JSON response that callers access without narrowing
+async function curl(method: string, path: string, query: object = null, body: object = null, headers: Record<string, string> = null, formFields: string[] = null, options: { verbose?: boolean; output?: string; uploadFile?: string } = {}): Promise<any> {
 	const curlCmd: string[] = ['curl'];
 
 	if (options.verbose) curlCmd.push('-v');
 	if (options.output) curlCmd.push(`--output "${options.output}"`);
 
-	if ((['PUT', 'DELETE', 'PATCH'].indexOf(method) >= 0) || (method == 'POST' && !formFields && !body)) {
+	if ((['PUT', 'DELETE', 'PATCH'].indexOf(method) >= 0) || (method === 'POST' && !formFields && !body)) {
 		curlCmd.push('-X');
 		curlCmd.push(method);
 	}
@@ -87,12 +90,12 @@ function extractCurlResponse(rawResult: string) {
 	return splitted.filter((line: string) => line.indexOf('<') === 0).join('\n');
 }
 
-const spawn = require('child_process').spawn;
+import { spawn } from 'child_process';
 
-let serverProcess: any = null;
+let serverProcess: ReturnType<typeof spawn> | null = null;
 
-function checkAndPrintResult(prefix: string, result: any) {
-	if (typeof result === 'object' && result && result.error) throw new Error(`${prefix}: ${JSON.stringify(result)}`);
+function checkAndPrintResult(prefix: string, result: unknown) {
+	if (typeof result === 'object' && result && 'error' in result) throw new Error(`${prefix}: ${JSON.stringify(result)}`);
 	console.info(prefix, result);
 }
 
@@ -107,14 +110,14 @@ async function main() {
 	fs.removeSync(`${serverRoot}/db-testing.sqlite`);
 
 	// const migrateCommand = 'NODE_ENV=testing node dist/app.js --migrate-latest --env dev';
-	const clearCommand = 'node dist/app.js --env dev --drop-tables';
-	const migrateCommand = 'node dist/app.js --env dev --migrate-latest';
+	const clearCommand = 'node dist/index.js --env dev --drop-tables';
+	const migrateCommand = 'node dist/index.js --env dev --migrate-latest';
 
 	await execCommand(clearCommand);
 	await execCommand(migrateCommand);
 
 	const serverCommandParams = [
-		'dist/app.js',
+		'dist/index.js',
 		'--pidfile', pidFilePath,
 		'--env', 'dev',
 	];
@@ -122,7 +125,6 @@ async function main() {
 	serverProcess = spawn('node', serverCommandParams, {
 		detached: true,
 		stdio: 'inherit',
-		// env: Object.assign({}, process.env, { NODE_ENV: 'testing' }),
 	});
 
 	const cleanUp = () => {
@@ -130,13 +132,14 @@ async function main() {
 		serverProcess.kill();
 	};
 
-	process.on('SIGINT', function() {
+	process.on('SIGINT', () => {
 		console.info('Received SIGINT signal - killing server');
 		cleanUp();
 		process.exit();
 	});
 
 	try {
+		// eslint-disable-next-line @typescript-eslint/no-explicit-any -- See curl() return — heterogeneous JSON response
 		let response: any = null;
 
 		console.info('Waiting for server to be ready...');

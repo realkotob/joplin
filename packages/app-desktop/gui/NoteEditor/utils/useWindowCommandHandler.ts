@@ -1,30 +1,43 @@
-import { useEffect } from 'react';
-import { FormNote, ScrollOptionTypes } from './types';
-import editorCommandDeclarations from '../editorCommandDeclarations';
-import CommandService, { CommandDeclaration, CommandRuntime, CommandContext } from '@joplin/lib/services/CommandService';
-import time from '@joplin/lib/time';
+import { MutableRefObject, RefObject, Dispatch, SetStateAction, useEffect, useContext } from 'react';
+import { Dispatch as ReduxDispatch } from 'redux';
+import { WindowCommandDependencies, NoteBodyEditorRef, OnChangeEvent, ScrollOptionTypes } from './types';
+import editorCommandDeclarations, { enabledCondition } from '../editorCommandDeclarations';
+import CommandService, { CommandDeclaration, CommandRuntime, CommandContext, RegisteredRuntime } from '@joplin/lib/services/CommandService';
+import { formatMsToLocal } from '@joplin/utils/time';
 import { reg } from '@joplin/lib/registry';
+import getWindowCommandPriority from './getWindowCommandPriority';
+import { State } from '@joplin/lib/reducer';
+import { WindowIdContext } from '../../NewWindowOrIFrame';
 
 const commandsWithDependencies = [
 	require('../commands/showLocalSearch'),
 	require('../commands/focusElementNoteTitle'),
 	require('../commands/focusElementNoteBody'),
+	require('../commands/focusElementNoteViewer'),
+	require('../commands/focusElementToolbar'),
+	require('../commands/pasteAsText'),
+	require('../commands/pasteAsMarkdown'),
 ];
 
+type OnBodyChange = (event: OnChangeEvent)=> void;
+
 interface HookDependencies {
-	formNote: FormNote;
-	setShowLocalSearch: Function;
-	dispatch: Function;
-	noteSearchBarRef: any;
-	editorRef: any;
-	titleInputRef: any;
-	saveNoteAndWait: Function;
-	setFormNote: Function;
+	setShowLocalSearch: Dispatch<SetStateAction<boolean>>;
+	dispatch: ReduxDispatch;
+	noteSearchBarRef: MutableRefObject<HTMLInputElement | null>;
+	editorRef: RefObject<NoteBodyEditorRef>;
+	titleInputRef: RefObject<HTMLInputElement>;
+	onBodyChange: OnBodyChange;
+	containerRef: RefObject<HTMLDivElement|null>;
 }
 
-function editorCommandRuntime(declaration: CommandDeclaration, editorRef: any, setFormNote: Function): CommandRuntime {
+function editorCommandRuntime(
+	declaration: CommandDeclaration,
+	editorRef: RefObject<NoteBodyEditorRef>,
+	onBodyChange: OnBodyChange,
+): CommandRuntime {
 	return {
-		execute: async (_context: CommandContext, ...args: any[]) => {
+		execute: async (_context: CommandContext, ...args: unknown[]) => {
 			if (!editorRef.current) {
 				reg.logger().warn('Received command, but editor is gone', declaration.name);
 				return;
@@ -38,7 +51,7 @@ function editorCommandRuntime(declaration: CommandDeclaration, editorRef: any, s
 			if (declaration.name === 'insertDateTime') {
 				return editorRef.current.execCommand({
 					name: 'insertText',
-					value: time.formatMsToLocal(new Date().getTime()),
+					value: formatMsToLocal(Date.now()),
 				});
 			} else if (declaration.name === 'scrollToHash') {
 				return editorRef.current.scrollTo({
@@ -46,9 +59,7 @@ function editorCommandRuntime(declaration: CommandDeclaration, editorRef: any, s
 					value: args[0],
 				});
 			} else if (declaration.name === 'editor.setText') {
-				setFormNote((prev: FormNote) => {
-					return { ...prev, body: args[0] };
-				});
+				onBodyChange({ content: args[0], changeId: 0 });
 			} else {
 				return editorRef.current.execCommand({
 					name: declaration.name,
@@ -56,37 +67,58 @@ function editorCommandRuntime(declaration: CommandDeclaration, editorRef: any, s
 				});
 			}
 		},
-		enabledCondition: '!modalDialogVisible && markdownEditorPaneVisible && oneNoteSelected && noteIsMarkdown',
+
+		// We disable the editor commands whenever a modal dialog is visible,
+		// otherwise the user might type something in a dialog and accidentally
+		// change something in the editor. However, we still enable them for
+		// GotoAnything so that it's possible to type eg `textBold` and bold the
+		// currently selected text.
+		//
+		// https://github.com/laurent22/joplin/issues/5707
+		enabledCondition: enabledCondition(declaration.name),
 	};
 }
 
 export default function useWindowCommandHandler(dependencies: HookDependencies) {
-	const { setShowLocalSearch, noteSearchBarRef, editorRef, titleInputRef, setFormNote } = dependencies;
+	const { setShowLocalSearch, noteSearchBarRef, editorRef, titleInputRef, onBodyChange, containerRef } = dependencies;
+	const windowId = useContext(WindowIdContext);
 
 	useEffect(() => {
+		const getRuntimePriority = (_state: State, targetWindowId: string|null) => {
+			return getWindowCommandPriority(containerRef, windowId === targetWindowId);
+		};
+
+		const deregisterCallbacks: RegisteredRuntime[] = [];
 		for (const declaration of editorCommandDeclarations) {
-			CommandService.instance().registerRuntime(declaration.name, editorCommandRuntime(declaration, editorRef, setFormNote));
+			const runtime = editorCommandRuntime(declaration, editorRef, onBodyChange);
+			deregisterCallbacks.push(CommandService.instance().registerRuntime(
+				declaration.name,
+				{ ...runtime, getPriority: getRuntimePriority },
+				true,
+			));
 		}
 
-		const dependencies = {
+		const dependencies: WindowCommandDependencies = {
 			editorRef,
 			setShowLocalSearch,
 			noteSearchBarRef,
 			titleInputRef,
+			containerRef,
 		};
 
 		for (const command of commandsWithDependencies) {
-			CommandService.instance().registerRuntime(command.declaration.name, command.runtime(dependencies));
+			const runtime = command.runtime(dependencies);
+			deregisterCallbacks.push(CommandService.instance().registerRuntime(
+				command.declaration.name,
+				{ ...runtime, getPriority: getRuntimePriority },
+				true,
+			));
 		}
 
 		return () => {
-			for (const declaration of editorCommandDeclarations) {
-				CommandService.instance().unregisterRuntime(declaration.name);
-			}
-
-			for (const command of commandsWithDependencies) {
-				CommandService.instance().unregisterRuntime(command.declaration.name);
+			for (const runtime of deregisterCallbacks) {
+				runtime.deregister();
 			}
 		};
-	}, [editorRef, setShowLocalSearch, noteSearchBarRef, titleInputRef]);
+	}, [editorRef, windowId, setShowLocalSearch, noteSearchBarRef, titleInputRef, onBodyChange, containerRef]);
 }

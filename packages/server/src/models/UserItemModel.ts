@@ -1,8 +1,22 @@
-import { ChangeType, Item, ItemType, UserItem, Uuid } from '../services/database/types';
+import { ChangeType, Item, UserItem, Uuid, ItemType } from '../services/database/types';
 import BaseModel, { DeleteOptions, LoadOptions, SaveOptions } from './BaseModel';
 import { unique } from '../utils/array';
 import { ErrorNotFound } from '../utils/errors';
 import { Knex } from 'knex';
+import { PerformanceTimer } from '../utils/time';
+import Logger from '@joplin/utils/Logger';
+import { isUniqueConstraintError } from '../db';
+
+const logger = Logger.create('UserItemModel');
+
+// addMulti can process a whole notebook at once, so item IDs are only ever logged
+// as a sample.
+const maxLoggedItemIds = 20;
+
+export const itemIdSample = (itemIds: Uuid[]) => {
+	const sample = itemIds.slice(0, maxLoggedItemIds).join(', ');
+	return itemIds.length > maxLoggedItemIds ? `${sample}, ... (${itemIds.length - maxLoggedItemIds} more)` : sample;
+};
 
 interface DeleteByShare {
 	id: Uuid;
@@ -16,6 +30,13 @@ export interface UserItemDeleteOptions extends DeleteOptions {
 	byUserItem?: UserItem;
 	byUserItemIds?: number[];
 	byShare?: DeleteByShare;
+	recordChanges?: boolean;
+}
+
+interface UserItemSaveOptions extends SaveOptions {
+	// Ignore unique constraint errors if a (user_id, item_id) pair already
+	// exists.
+	ignoreAlreadyExists?: boolean;
 }
 
 export default class UserItemModel extends BaseModel<UserItem> {
@@ -63,6 +84,11 @@ export default class UserItemModel extends BaseModel<UserItem> {
 			.where('user_items.user_id', '=', userId);
 	}
 
+	public async countWithUserId(userId: Uuid): Promise<number> {
+		const count = await this.db(this.tableName).count('*').where('user_id', '=', userId);
+		return count[0].count;
+	}
+
 	public async byUserId(userId: Uuid): Promise<UserItem[]> {
 		return this.db(this.tableName).where('user_id', '=', userId);
 	}
@@ -81,14 +107,14 @@ export default class UserItemModel extends BaseModel<UserItem> {
 			.where('user_items.user_id', '=', userId);
 	}
 
-	public async deleteByUserItem(userId: Uuid, itemId: Uuid): Promise<void> {
+	public async deleteByUserItem(userId: Uuid, itemId: Uuid, options: UserItemDeleteOptions = null): Promise<void> {
 		const userItem = await this.byUserAndItemId(userId, itemId);
 		if (!userItem) throw new ErrorNotFound(`No such user_item: ${userId} / ${itemId}`);
-		await this.deleteBy({ byUserItem: userItem });
+		await this.deleteBy({ ...options, byUserItem: userItem });
 	}
 
-	public async deleteByItemIds(itemIds: Uuid[]): Promise<void> {
-		await this.deleteBy({ byItemIds: itemIds });
+	public async deleteByItemIds(itemIds: Uuid[], options: UserItemDeleteOptions = null): Promise<void> {
+		await this.deleteBy({ ...options, byItemIds: itemIds });
 	}
 
 	public async deleteByShareId(shareId: Uuid): Promise<void> {
@@ -111,36 +137,99 @@ export default class UserItemModel extends BaseModel<UserItem> {
 		await this.deleteBy({ byShareId: shareId, byUserId: userId });
 	}
 
-	public async add(userId: Uuid, itemId: Uuid, options: SaveOptions = {}): Promise<void> {
-		const item = await this.models().item().load(itemId, { fields: ['id', 'name'] });
+	public async itemIdsByName(userId: Uuid, names: string[]) {
+		const output = new Map<string, Uuid>();
+		for (let i = 0; i < names.length; i += 500) {
+			const items = await this.models().item().loadByNames(userId, names.slice(i, i + 500), { fields: ['id', 'name'] });
+			for (const item of items) output.set(item.name, item.id);
+		}
+		return output;
+	}
+
+	public async add(userId: Uuid, itemId: Uuid, options: UserItemSaveOptions = {}): Promise<void> {
+		const item = await this.models().item().load(itemId, { fields: ['id', 'name', 'owner_id'] });
+		if (!item) {
+			throw new ErrorNotFound(`No such item: ${itemId}`);
+		}
 		await this.addMulti(userId, [item], options);
 	}
 
-	public async addMulti(userId: Uuid, itemsQuery: Knex.QueryBuilder | Item[], options: SaveOptions = {}): Promise<void> {
+	public async addMulti(userId: Uuid, itemsQuery: Knex.QueryBuilder | Item[], options: UserItemSaveOptions = {}) {
+		const perfTimer = new PerformanceTimer(logger, 'addMulti');
+
+		perfTimer.push('Main');
+
 		const items: Item[] = Array.isArray(itemsQuery) ? itemsQuery : await itemsQuery.whereNotIn('id', this.db('user_items').select('item_id').where('user_id', '=', userId));
-		if (!items.length) return;
 
-		await this.withTransaction(async () => {
-			for (const item of items) {
-				if (!('name' in item) || !('id' in item)) throw new Error('item.id and item.name must be set');
+		// Callers such as ShareModel::createSharedFolderUserItems only call this after
+		// determining that items are missing, so selecting nothing means the caller's view
+		// and this query disagree. Log it to tell that case apart from a failing insert.
+		if (!items.length) {
+			logger.info(`addMulti: No item to add for user ${userId} (caller passed ${Array.isArray(itemsQuery) ? 'an array' : 'a query'})`);
+			perfTimer.pop();
+			return [];
+		}
 
-				await super.save({
-					user_id: userId,
-					item_id: item.id,
-				}, options);
+		logger.info(`addMulti: Adding ${items.length} items for user ${userId}: ${itemIdSample(items.map(i => i.id))}`);
 
-				if (this.models().item().shouldRecordChange(item.name)) {
-					await this.models().change().save({
-						item_type: ItemType.UserItem,
-						item_id: item.id,
-						item_name: item.name,
-						type: ChangeType.Create,
-						previous_item: '',
-						user_id: userId,
-					});
-				}
+		perfTimer.push(`Processing ${items.length} items`);
+
+		const skippedItemIds: Uuid[] = [];
+		const nameTakenItemIds: Uuid[] = [];
+		const itemIdsByName = await this.itemIdsByName(userId, items.filter(i => i.owner_id !== userId).map(i => i.name));
+
+		for (const item of items) {
+			if (!('name' in item) || !('id' in item) || !('owner_id' in item)) throw new Error('item.id, item.name and item.owner_id must be set');
+
+			// Items are looked up by name, so a shared item with the same name as another item in this user's account
+			// would make those lookups pick either one, and the user's own uploads could go to the other user's item
+			const nameTakenBy = itemIdsByName.get(item.name);
+			if (item.owner_id !== userId && nameTakenBy && nameTakenBy !== item.id) {
+				nameTakenItemIds.push(item.id);
+				continue;
 			}
-		}, 'UserItemModel::addMulti');
+			itemIdsByName.set(item.name, item.id);
+
+			await this.withTransaction(async () => {
+				try {
+					await super.save({
+						user_id: userId,
+						item_id: item.id,
+					}, options);
+
+					if (this.models().item().shouldRecordChange(item.name)) {
+						await this.models().change().recordChange({
+							itemName: item.name,
+							itemId: item.id,
+							sourceUserId: userId,
+							shareId: item.jop_share_id ?? '',
+							previousItem: { jop_share_id: '' },
+							type: ChangeType.Create,
+							itemType: ItemType.UserItem,
+						});
+					}
+				} catch (error) {
+					if (!options.ignoreAlreadyExists || !isUniqueConstraintError(error)) {
+						throw error;
+					}
+					skippedItemIds.push(item.id);
+				}
+			}, 'UserItemModel::addMulti');
+		}
+
+		if (skippedItemIds.length) {
+			logger.info(`addMulti: Skipped ${skippedItemIds.length} already existing user items for user ${userId}: ${itemIdSample(skippedItemIds)}`);
+		}
+
+		if (nameTakenItemIds.length) {
+			logger.info(`addMulti: Skipped ${nameTakenItemIds.length} items for user ${userId} because the user already has a different item with the same name: ${itemIdSample(nameTakenItemIds)}`);
+		}
+
+		perfTimer.pop();
+
+		perfTimer.pop();
+
+		return nameTakenItemIds;
 	}
 
 	public async save(_userItem: UserItem, _options: SaveOptions = {}): Promise<UserItem> {
@@ -152,6 +241,11 @@ export default class UserItemModel extends BaseModel<UserItem> {
 	}
 
 	private async deleteBy(options: UserItemDeleteOptions = {}): Promise<void> {
+		options = {
+			recordChanges: true,
+			...options,
+		};
+
 		let userItems: UserItem[] = [];
 
 		if (options.byShareId && options.byUserId) {
@@ -168,32 +262,37 @@ export default class UserItemModel extends BaseModel<UserItem> {
 		} else if (options.byUserItem) {
 			userItems = [options.byUserItem];
 		} else if (options.byUserItemIds) {
-			userItems = await this.loadByIds(options.byUserItemIds as any);
+			userItems = await this.loadByIds(options.byUserItemIds);
 		} else {
 			throw new Error('Invalid options');
 		}
 
 		const itemIds = unique(userItems.map(ui => ui.item_id));
-		const items = await this.models().item().loadByIds(itemIds, { fields: ['id', 'name'] });
+		const items = await this.models().item().loadByIds(itemIds, { fields: ['id', 'name', 'jop_share_id'] });
 
 		await this.withTransaction(async () => {
 			for (const userItem of userItems) {
 				const item = items.find(i => i.id === userItem.item_id);
 
-				if (this.models().item().shouldRecordChange(item.name)) {
-					await this.models().change().save({
-						item_type: ItemType.UserItem,
-						item_id: userItem.item_id,
-						item_name: item.name,
+				// The item may have been deleted between the async calls above
+				if (!item) continue;
+
+				if (options.recordChanges && this.models().item().shouldRecordChange(item.name)) {
+					const shareId = item.jop_share_id;
+					await this.models().change().recordChange({
+						itemName: item.name,
+						itemId: userItem.item_id,
+						sourceUserId: userItem.user_id,
+						shareId,
+						previousItem: { jop_share_id: shareId },
 						type: ChangeType.Delete,
-						previous_item: '',
-						user_id: userItem.user_id,
+						itemType: ItemType.UserItem,
 					});
 				}
 			}
 
 			await this.db(this.tableName).whereIn('id', userItems.map(ui => ui.id)).delete();
-		}, 'ItemModel::delete');
+		}, 'UserItemModel::delete');
 	}
 
 }

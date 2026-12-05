@@ -1,6 +1,8 @@
+import { RenderResultPluginAsset } from '@joplin/renderer/types';
+
 export interface RenderedBody {
 	html: string;
-	pluginAssets: any[];
+	pluginAssets: RenderResultPluginAsset[];
 }
 
 export function defaultRenderedBody(): RenderedBody {
@@ -8,4 +10,9 @@ export function defaultRenderedBody(): RenderedBody {
 		html: '',
 		pluginAssets: [],
 	};
+}
+
+export enum CodeMirrorVersion {
+	CodeMirror5,
+	CodeMirror6,
 }

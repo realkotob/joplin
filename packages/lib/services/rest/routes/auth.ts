@@ -20,7 +20,7 @@ export default async function(request: Request, id: string = null, _link: string
 		if (id === 'check') {
 			if ('auth_token' in request.query) {
 				if (context.authToken && request.query.auth_token === context.authToken.value) {
-					const output: any = {
+					const output: { status: AuthTokenStatus; token?: string } = {
 						status: context.authToken.status,
 					};
 

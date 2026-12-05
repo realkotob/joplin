@@ -1,25 +1,28 @@
 import * as vm from 'vm';
 import Plugin from '@joplin/lib/services/plugins/Plugin';
-import sandboxProxy from '@joplin/lib/services/plugins/sandboxProxy';
 import BasePluginRunner from '@joplin/lib/services/plugins/BasePluginRunner';
 import executeSandboxCall from '@joplin/lib/services/plugins/utils/executeSandboxCall';
 import Global from '@joplin/lib/services/plugins/api/Global';
 import mapEventHandlersToIds, { EventHandlers } from '@joplin/lib/services/plugins/utils/mapEventHandlersToIds';
 import uuid from '@joplin/lib/uuid';
+import Joplin from '@joplin/lib/services/plugins/api/Joplin';
+import { Console } from 'console';
+const sandboxProxy = require('@joplin/lib/services/plugins/sandboxProxy');
 
 function createConsoleWrapper(pluginId: string) {
-	const wrapper: any = {};
+	const wrapper: Record<string, (...args: unknown[])=> unknown> = {};
 
 	for (const n in console) {
+		// eslint-disable-next-line no-console
 		if (!console.hasOwnProperty(n)) continue;
-		wrapper[n] = (...args: any[]) => {
+		wrapper[n] = (...args: unknown[]) => {
 			const newArgs = args.slice();
 			newArgs.splice(0, 0, `Plugin "${pluginId}":`);
-			return (console as any)[n](...newArgs);
+			return (console as unknown as Record<string, (...args: unknown[])=> unknown>)[n](...newArgs);
 		};
 	}
 
-	return wrapper;
+	return wrapper as unknown as typeof Console;
 }
 
 // The CLI plugin runner is more complex than it needs to be because it more or less emulates
@@ -29,41 +32,60 @@ function createConsoleWrapper(pluginId: string) {
 // For example, all plugin calls go through a proxy, however they could made directly since
 // the plugin script is running within the same process as the main app.
 
+interface SandboxProxy {
+	joplin: Joplin;
+	console: typeof Console;
+	stop: ()=> void;
+}
+
 export default class PluginRunner extends BasePluginRunner {
 
 	private eventHandlers_: EventHandlers = {};
-	private activeSandboxCalls_: any = {};
+	private activeSandboxCalls_: Record<string, boolean> = {};
+	private sandboxProxies: Map<string, SandboxProxy> = new Map();
 
-	constructor() {
+	public constructor() {
 		super();
 
 		this.eventHandler = this.eventHandler.bind(this);
 	}
 
-	private async eventHandler(eventHandlerId: string, args: any[]) {
+	private async eventHandler(eventHandlerId: string, args: unknown[]) {
 		const cb = this.eventHandlers_[eventHandlerId];
 		return cb(...args);
 	}
 
 	private newSandboxProxy(pluginId: string, sandbox: Global) {
-		const target = async (path: string, args: any[]) => {
+		let stopped = false;
+
+		const target = async (path: string, args: unknown[]) => {
+			if (stopped) {
+				throw new Error(`Plugin with ID ${pluginId} has been stopped. Cannot execute sandbox call.`);
+			}
+
 			const callId = `${pluginId}::${path}::${uuid.createNano()}`;
 			this.activeSandboxCalls_[callId] = true;
 			const promise = executeSandboxCall(pluginId, sandbox, `joplin.${path}`, mapEventHandlersToIds(args, this.eventHandlers_), this.eventHandler);
-			promise.finally(() => {
+			// eslint-disable-next-line promise/prefer-await-to-then -- Old code before rule was applied
+			void promise.finally(() => {
 				delete this.activeSandboxCalls_[callId];
 			});
 			return promise;
 		};
 
-		return {
+		const proxy = {
 			joplin: sandboxProxy(target),
 			console: createConsoleWrapper(pluginId),
+			stop: () => {
+				stopped = true;
+			},
 		};
+		this.sandboxProxies.set(pluginId, proxy);
+		return proxy;
 	}
 
-	async run(plugin: Plugin, sandbox: Global): Promise<void> {
-		return new Promise((resolve: Function, reject: Function) => {
+	public async run(plugin: Plugin, sandbox: Global): Promise<void> {
+		return new Promise<void>((resolve, reject) => {
 			const onStarted = () => {
 				plugin.off('started', onStarted);
 				resolve();
@@ -81,9 +103,16 @@ export default class PluginRunner extends BasePluginRunner {
 		});
 	}
 
+	public async stop(plugin: Plugin): Promise<void> {
+		// TODO: Node VM doesn't support stopping plugins without running them in a child process.
+		// For now, we stop the plugin by making interactions with the Joplin API throw Errors.
+		const proxy = this.sandboxProxies.get(plugin.id);
+		proxy?.stop();
+	}
+
 	public async waitForSandboxCalls(): Promise<void> {
 		const startTime = Date.now();
-		return new Promise((resolve: Function, reject: Function) => {
+		return new Promise<void>((resolve, reject) => {
 			const iid = setInterval(() => {
 				if (!Object.keys(this.activeSandboxCalls_).length) {
 					clearInterval(iid);

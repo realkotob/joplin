@@ -6,16 +6,16 @@ import { resourceService, decryptionWorker, supportDir, encryptionService, loadE
 import Folder from '../models/Folder';
 import Note from '../models/Note';
 import Resource from '../models/Resource';
-import SearchEngine from '../services/searchengine/SearchEngine';
+import SearchEngine from './search/SearchEngine';
 import { loadMasterKeysFromSettings, setupAndEnableEncryption } from './e2ee/utils';
+import Setting from '../models/Setting';
 
-describe('services/ResourceService', function() {
+describe('services/ResourceService', () => {
 
-	beforeEach(async (done) => {
+	beforeEach(async () => {
 		await setupDatabaseAndSynchronizer(1);
 		await setupDatabaseAndSynchronizer(2);
 		await switchClient(1);
-		done();
 	});
 
 	it('should delete orphaned resources', (async () => {
@@ -49,7 +49,20 @@ describe('services/ResourceService', function() {
 		expect(!(await NoteResource.all()).length).toBe(true);
 	}));
 
-	it('should not delete resource if still associated with at least one note', (async () => {
+	it.each([
+		{
+			linkStyle: 'image 1',
+			markupTag: (id: string) => `![image](:/${id})`,
+		},
+		{
+			linkStyle: 'image 2',
+			markupTag: (id: string) => `![image][image]\n\n[image]: :/${id}`,
+		},
+		{
+			linkStyle: 'html link',
+			markupTag: (id: string) => `<a href=":/${id}">test</a>`,
+		},
+	])('should not delete resource if still associated with at least one note (link style: $linkStyle)', (async ({ markupTag }) => {
 		const service = new ResourceService();
 
 		const folder1 = await Folder.save({ title: 'folder1' });
@@ -64,7 +77,7 @@ describe('services/ResourceService', function() {
 
 		await service.indexNoteResources();
 
-		await Note.save({ id: note2.id, body: Resource.markdownTag(resource1) });
+		await Note.save({ id: note2.id, body: markupTag(resource1.id) });
 
 		await service.indexNoteResources();
 
@@ -122,6 +135,90 @@ describe('services/ResourceService', function() {
 		const after = (await NoteResource.all())[0];
 
 		expect(before.last_seen_time).toBe(after.last_seen_time);
+	}));
+
+	it('should index locked note resources when note lock is disabled', (async () => {
+		const service = new ResourceService();
+
+		const folder1 = await Folder.save({ title: 'folder1' });
+		const resource1 = await shim.createResourceFromPath(`${supportDir}/photo.jpg`);
+		const resource2 = await shim.createResourceFromPath(`${supportDir}/welcome.pdf`);
+		const note1 = await Note.save({
+			title: 'locked note',
+			parent_id: folder1.id,
+			body: `encrypted body [](:/${resource2.id})`,
+			is_locked: 1,
+			extracted_resource_ids: ` ${resource1.id},not-a-resource-id,${folder1.id},${resource1.id} `,
+		});
+
+		Setting.setValue('featureFlag.noteLock', false);
+		await service.indexNoteResources();
+
+		expect(await NoteResource.associatedNoteIds(resource1.id)).toEqual([note1.id]);
+		expect(await NoteResource.associatedNoteIds(resource2.id)).toEqual([]);
+		expect(await NoteResource.associatedNoteIds('not-a-resource-id')).toEqual([]);
+		expect(await NoteResource.associatedNoteIds(folder1.id)).toEqual([]);
+
+		await Note.save({
+			id: note1.id,
+			body: 'modified encrypted body',
+		});
+		await service.indexNoteResources();
+
+		expect(await NoteResource.associatedNoteIds(resource1.id)).toEqual([note1.id]);
+
+		await Note.save({
+			id: note1.id,
+			body: 'encrypted body',
+			is_locked: 1,
+			extracted_resource_ids: '',
+		});
+		await service.indexNoteResources();
+
+		expect(await NoteResource.associatedNoteIds(resource1.id)).toEqual([]);
+	}));
+
+	it('should continue indexing after a locked encrypted note', (async () => {
+		const service = new ResourceService();
+
+		const folder1 = await Folder.save({ title: 'folder1' });
+		const lockedResource = await shim.createResourceFromPath(`${supportDir}/photo.jpg`);
+		const normalResource = await shim.createResourceFromPath(`${supportDir}/welcome.pdf`);
+		const lockedNote = await Note.save({
+			title: 'locked note',
+			parent_id: folder1.id,
+			body: 'encrypted body',
+			encryption_applied: 1,
+			is_locked: 1,
+			extracted_resource_ids: lockedResource.id,
+		});
+		const normalNote = await Note.save({
+			title: 'normal note',
+			parent_id: folder1.id,
+			body: `[](:/${normalResource.id})`,
+		});
+
+		await service.indexNoteResources();
+
+		expect(await NoteResource.associatedNoteIds(lockedResource.id)).toEqual([lockedNote.id]);
+		expect(await NoteResource.associatedNoteIds(normalResource.id)).toEqual([normalNote.id]);
+	}));
+
+	it('should index locked note resources after sync', (async () => {
+		const resource = await shim.createResourceFromPath(`${supportDir}/photo.jpg`);
+		const note = await Note.save({
+			title: 'locked note',
+			body: 'encrypted body',
+			is_locked: 1,
+			extracted_resource_ids: resource.id,
+		});
+		await synchronizer().start();
+
+		await switchClient(2);
+		await synchronizer().start();
+		await resourceService().indexNoteResources();
+
+		expect(await NoteResource.associatedNoteIds(resource.id)).toEqual([note.id]);
 	}));
 
 	it('should not delete resources that are associated with an encrypted note', (async () => {
@@ -236,30 +333,20 @@ describe('services/ResourceService', function() {
 		expect(await Resource.load(resource.id)).toBeTruthy();
 	}));
 
-	// it('should auto-delete resource even if the associated note was deleted immediately', (async () => {
-	// 	// Previoulsy, when a resource was be attached to a note, then the
-	// 	// note was immediately deleted, the ResourceService would not have
-	// 	// time to quick in an index the resource/note relation. It means
-	// 	// that when doing the orphan resource deletion job, those
-	// 	// resources would permanently stay behing.
-	// 	// https://github.com/laurent22/joplin/issues/932
+	it('should still create associations for notes in the trash', async () => {
+		const note = await Note.save({});
+		await shim.attachFileToNote(note, `${supportDir}/photo.jpg`);
+		await Note.delete(note.id, { toTrash: true });
+		await resourceService().indexNoteResources();
 
-	// 	const service = new ResourceService();
+		// Check that the association is made despite the note being deleted
+		const noteResources = await NoteResource.all();
+		expect(noteResources.length).toBe(1);
+		expect(noteResources[0].note_id).toBe(note.id);
 
-	// 	let note = await Note.save({});
-	// 	note = await shim.attachFileToNote(note, `${supportDir}/photo.jpg`);
-	// 	const resource = (await Resource.all())[0];
-
-	// 	const noteIds = await NoteResource.associatedNoteIds(resource.id);
-
-	// 	expect(noteIds[0]).toBe(note.id);
-
-	// 	await Note.save({ id: note.id, body: '' });
-
-	// 	await resourceService().indexNoteResources();
-	// 	await service.deleteOrphanResources(0);
-
-	// 	expect((await Resource.all()).length).toBe(0);
-	// }));
+		// Also check that the resources are not deleted as orphan
+		await resourceService().deleteOrphanResources(0);
+		expect((await NoteResource.all()).length).toBe(1);
+	});
 
 });

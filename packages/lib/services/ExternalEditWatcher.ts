@@ -1,26 +1,43 @@
-import Logger from '../Logger';
+import Logger from '@joplin/utils/Logger';
 import Setting from '../models/Setting';
 import shim from '../shim';
-import { fileExtension, basename, toSystemSlashes } from '../path-utils';
+import { basename, toSystemSlashes } from '../path-utils';
 import time from '../time';
 import { NoteEntity } from './database/types';
-
 import Note from '../models/Note';
-const EventEmitter = require('events');
-const { splitCommandString } = require('../string-utils');
-const spawn = require('child_process').spawn;
-const chokidar = require('chokidar');
+import { openFileWithExternalEditor } from './ExternalEditWatcher/utils';
+import AsyncActionQueue from '../AsyncActionQueue';
+import { EventEmitter } from 'events';
+import * as chokidar from 'chokidar';
+const md5 = require('md5');
 const { ErrorNotFound } = require('./rest/utils/errors');
+
+interface ChangeEventContext {
+	path: string;
+}
+
+type DispatchFn = (action: { type: string; [key: string]: unknown })=> void;
+// Bridge() returns the desktop bridge with methods openItem/openExternal/etc. used by the external-editor helper.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Concrete bridge type lives in app-desktop; lib references it structurally
+type BridgeFn = ()=> any;
+
+const hashNoteContent = (content: string) => md5(content);
+type ItemId = string;
 
 export default class ExternalEditWatcher {
 
-	private dispatch: Function;
-	private bridge_: Function;
+	private dispatch: DispatchFn;
+	private bridge_: BridgeFn;
 	private logger_: Logger = new Logger();
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- chokidar typings vary across platforms; we use a small subset (watch/on/unwatch/close) treated structurally
 	private watcher_: any = null;
-	private eventEmitter_: any = new EventEmitter();
-	private skipNextChangeEvent_: any = {};
+	private changeEventQueue_: AsyncActionQueue<ChangeEventContext>;
+	private eventEmitter_: EventEmitter = new EventEmitter();
+	private skipNextChangeEvent_: Map<ItemId, boolean> = new Map();
+	private lastNoteContentHash_: Map<ItemId, string> = new Map();
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- See watcher_ above
 	private chokidar_: any = chokidar;
+	private watcherReady_: Promise<void> = null;
 
 	private static instance_: ExternalEditWatcher;
 
@@ -30,9 +47,33 @@ export default class ExternalEditWatcher {
 		return this.instance_;
 	}
 
-	public initialize(bridge: Function, dispatch: Function) {
+	public initialize(bridge: BridgeFn, dispatch: DispatchFn) {
 		this.bridge_ = bridge;
 		this.dispatch = dispatch;
+
+		// Chokidar skips repeated events for the same file.
+		// As a result, it may be possible for something similar to the following to happen:
+		// 1. A user makes a change to a file in an external editor.
+		// 2. The external editor truncates the file to just before the change.
+		// 3. Joplin receives an event from Chokidar and reads the truncated file.
+		// 4. The external editor writes the remainder of the file (with the user's change).
+		// 5. The change event is ignored (throttled by Chokidar) since it happened within
+		//    50 ms of the change from step 2.
+		// 6. The note remains truncated in Joplin.
+		//
+		// To avoid this, we use an AsyncActionQueue to delay processing change events received
+		// from Chokidar.
+		// The timeout must be at least the throttling delay used internally by chokidar.
+		// With Chokidar 3.6.0, this throttling delay is 50ms.
+		// https://github.com/laurent22/joplin/issues/14954
+		const timeout = 55;
+		this.changeEventQueue_ = new AsyncActionQueue<ChangeEventContext>(timeout);
+		this.changeEventQueue_.setCanSkipTaskHandler((task1, task2) => {
+			// Only skip change events for the same path
+			const context1 = task1.context;
+			const context2 = task2.context;
+			return context1.path === context2.path;
+		});
 	}
 
 	public externalApi() {
@@ -43,46 +84,52 @@ export default class ExternalEditWatcher {
 		};
 
 		return {
-			openAndWatch: async (args: any) => {
+			openAndWatch: async (args: { noteId: string }) => {
 				const note = await loadNote(args.noteId);
 				return this.openAndWatch(note);
 			},
-			stopWatching: async (args: any) => {
+			stopWatching: async (args: { noteId: string }) => {
 				return this.stopWatching(args.noteId);
 			},
-			noteIsWatched: async (args: any) => {
+			noteIsWatched: async (args: { noteId: string }) => {
 				const note = await loadNote(args.noteId);
 				return this.noteIsWatched(note);
 			},
 		};
 	}
 
-	tempDir() {
+	public tempDir() {
 		return Setting.value('profileDir');
 	}
 
-	on(eventName: string, callback: Function) {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- EventEmitter events carry heterogeneous payloads by name; per-event typing would need a string-literal map across all callers
+	public on(eventName: string, callback: (...args: any[])=> void) {
 		return this.eventEmitter_.on(eventName, callback);
 	}
 
-	off(eventName: string, callback: Function) {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- See on() above
+	public off(eventName: string, callback: (...args: any[])=> void) {
 		return this.eventEmitter_.removeListener(eventName, callback);
 	}
 
-	setLogger(l: Logger) {
+	public setLogger(l: Logger) {
 		this.logger_ = l;
 	}
 
-	logger() {
+	public logger() {
 		return this.logger_;
 	}
 
-	watch(fileToWatch: string) {
+	public watch(fileToWatch: string) {
 		if (!this.chokidar_) return;
 
 		if (!this.watcher_) {
 			this.watcher_ = this.chokidar_.watch(fileToWatch, {
 				useFsEvents: false,
+			});
+
+			this.watcherReady_ = new Promise<void>(resolve => {
+				this.watcher_.on('ready', () => resolve());
 			});
 
 			this.watcher_.on('all', async (event: string, path: string) => {
@@ -98,61 +145,14 @@ export default class ExternalEditWatcher {
 				} else if (event === 'change') {
 					const id = this.noteFilePathToId_(path);
 
-					if (!this.skipNextChangeEvent_[id]) {
-						const note = await Note.load(id);
-
-						if (!note) {
-							this.logger().warn(`ExternalEditWatcher: Watched note has been deleted: ${id}`);
-							void this.stopWatching(id);
-							return;
-						}
-
-						let noteContent = await shim.fsDriver().readFile(path, 'utf-8');
-
-						// In some very rare cases, the "change" event is going to be emitted but the file will be empty.
-						// This is likely to be the editor that first clears the file, then writes the content to it, so if
-						// the file content is read very quickly after the change event, we'll get empty content.
-						// Usually, re-reading the content again will fix the issue and give back the file content.
-						// To replicate on Windows: associate Typora as external editor, and leave Ctrl+S pressed -
-						// it will keep on saving very fast and the bug should happen at some point.
-						// Below we re-read the file multiple times until we get the content, but in my tests it always
-						// work in the first try anyway. The loop is just for extra safety.
-						// https://github.com/laurent22/joplin/issues/1854
-						if (!noteContent) {
-							this.logger().warn(`ExternalEditWatcher: Watched note is empty - this is likely to be a bug and re-reading the note should fix it. Trying again... ${id}`);
-
-							for (let i = 0; i < 10; i++) {
-								noteContent = await shim.fsDriver().readFile(path, 'utf-8');
-								if (noteContent) {
-									this.logger().info(`ExternalEditWatcher: Note is now readable: ${id}`);
-									break;
-								}
-								await time.msleep(100);
-							}
-
-							if (!noteContent) this.logger().warn(`ExternalEditWatcher: Could not re-read note - user might have purposely deleted note content: ${id}`);
-						}
-
-						const updatedNote = await Note.unserializeForEdit(noteContent);
-						updatedNote.id = id;
-						updatedNote.parent_id = note.parent_id;
-						await Note.save(updatedNote);
-						this.eventEmitter_.emit('noteChange', { id: updatedNote.id, note: updatedNote });
+					if (!this.skipNextChangeEvent_.has(id)) {
+						this.changeEventQueue_.push(() => this.onNoteChange_(path), { path });
+					} else {
+						this.logger().debug('ExternalEditWatcher: Skipping this event.');
+						this.skipNextChangeEvent_.delete(id);
 					}
-
-					this.skipNextChangeEvent_ = {};
 				} else if (event === 'error') {
 					this.logger().error('ExternalEditWatcher: error');
-				}
-			});
-			// Hack to support external watcher on some linux applications (gedit, gvim, etc)
-			// taken from https://github.com/paulmillr/chokidar/issues/591
-			this.watcher_.on('raw', async (event: string, _path: string, options: any) => {
-				const watchedPath: string = options.watchedPath;
-				this.logger().debug(`ExternalEditWatcher: Raw event: ${event}: ${watchedPath}`);
-				if (event === 'rename') {
-					this.watcher_.unwatch(watchedPath);
-					this.watcher_.add(watchedPath);
 				}
 			});
 		} else {
@@ -162,21 +162,84 @@ export default class ExternalEditWatcher {
 		return this.watcher_;
 	}
 
-	noteIdToFilePath_(noteId: string) {
+	private async onNoteChange_(path: string) {
+		const id = this.noteFilePathToId_(path);
+		const note = await Note.load(id);
+
+		if (!note) {
+			this.logger().warn(`ExternalEditWatcher: Watched note has been deleted: ${id}`);
+			void this.stopWatching(id);
+			return;
+		}
+
+		let noteContent: string;
+		try {
+			noteContent = await shim.fsDriver().readFile(path, 'utf-8');
+		} catch (error) {
+			if (error.code === 'ENOENT') {
+				this.logger().warn(`ExternalEditWatcher: Watched file no longer exists: ${path}`);
+				void this.stopWatching(id);
+				return;
+			}
+			throw error;
+		}
+
+		// In some very rare cases, the "change" event is going to be emitted but the file will be empty.
+		// This is likely to be the editor that first clears the file, then writes the content to it, so if
+		// the file content is read very quickly after the change event, we'll get empty content.
+		// Usually, re-reading the content again will fix the issue and give back the file content.
+		// To replicate on Windows: associate Typora as external editor, and leave Ctrl+S pressed -
+		// it will keep on saving very fast and the bug should happen at some point.
+		// Below we re-read the file multiple times until we get the content, but in my tests it always
+		// work in the first try anyway. The loop is just for extra safety.
+		// https://github.com/laurent22/joplin/issues/1854
+		if (!noteContent) {
+			this.logger().warn(`ExternalEditWatcher: Watched note is empty - this is likely to be a bug and re-reading the note should fix it. Trying again... ${id}`);
+
+			for (let i = 0; i < 10; i++) {
+				noteContent = await shim.fsDriver().readFile(path, 'utf-8');
+				if (noteContent) {
+					this.logger().info(`ExternalEditWatcher: Note is now readable: ${id}`);
+					break;
+				}
+				await time.msleep(100);
+			}
+
+			if (!noteContent) this.logger().warn(`ExternalEditWatcher: Could not re-read note - user might have purposely deleted note content: ${id}`);
+		}
+
+		const contentHash = hashNoteContent(noteContent);
+		if (contentHash === this.lastNoteContentHash_.get(id)) {
+			this.logger().info('ExternalEditWatcher: No changes since last write');
+			return;
+		}
+
+		this.logger().debug('ExternalEditWatcher: Updating note object.');
+
+		const updatedNote = await Note.unserializeForEdit(noteContent);
+		updatedNote.id = id;
+		updatedNote.parent_id = note.parent_id;
+		await Note.save(updatedNote);
+		this.eventEmitter_.emit('noteChange', { id: updatedNote.id, note: updatedNote });
+
+		this.lastNoteContentHash_.set(id, contentHash);
+	}
+
+	private noteIdToFilePath_(noteId: string) {
 		return `${this.tempDir()}/edit-${noteId}.md`;
 	}
 
-	noteFilePathToId_(path: string) {
-		let id: any = toSystemSlashes(path, 'linux').split('/');
-		if (!id.length) throw new Error(`Invalid path: ${path}`);
-		id = id[id.length - 1];
-		id = id.split('.');
-		id.pop();
-		id = id[0].split('-');
-		return id[1];
+	private noteFilePathToId_(path: string) {
+		const pathParts = toSystemSlashes(path, 'linux').split('/');
+		if (!pathParts.length) throw new Error(`Invalid path: ${path}`);
+		const fileName = pathParts[pathParts.length - 1];
+		const fileNameParts = fileName.split('.');
+		fileNameParts.pop();
+		const idParts = fileNameParts[0].split('-');
+		return idParts[1];
 	}
 
-	watchedFiles() {
+	public watchedFiles() {
 		if (!this.watcher_) return [];
 
 		const output = [];
@@ -194,7 +257,7 @@ export default class ExternalEditWatcher {
 		return output;
 	}
 
-	noteIsWatched(note: NoteEntity) {
+	public noteIsWatched(note: NoteEntity) {
 		if (!this.watcher_) return false;
 
 		const noteFilename = basename(this.noteIdToFilePath_(note.id));
@@ -213,69 +276,7 @@ export default class ExternalEditWatcher {
 		return false;
 	}
 
-	textEditorCommand() {
-		const editorCommand = Setting.value('editor');
-		if (!editorCommand) return null;
-
-		const s = splitCommandString(editorCommand, { handleEscape: false });
-		const path = s.splice(0, 1);
-		if (!path.length) throw new Error(`Invalid editor command: ${editorCommand}`);
-
-		return {
-			path: path[0],
-			args: s,
-		};
-	}
-
-	async spawnCommand(path: string, args: string[], options: any) {
-		return new Promise((resolve, reject) => {
-			// App bundles need to be opened using the `open` command.
-			// Additional args can be specified after --args, and the
-			// -n flag is needed to ensure that the app is always launched
-			// with the arguments. Without it, if the app is already opened,
-			// it will just bring it to the foreground without opening the file.
-			// So the full command is:
-			//
-			// open -n /path/to/editor.app --args -app-flag -bla /path/to/file.md
-			//
-			if (shim.isMac() && fileExtension(path) === 'app') {
-				args = args.slice();
-				args.splice(0, 0, '--args');
-				args.splice(0, 0, path);
-				args.splice(0, 0, '-n');
-				path = 'open';
-			}
-
-			const wrapError = (error: any) => {
-				if (!error) return error;
-				const msg = error.message ? [error.message] : [];
-				msg.push(`Command was: "${path}" ${args.join(' ')}`);
-				error.message = msg.join('\n\n');
-				return error;
-			};
-
-			try {
-				const subProcess = spawn(path, args, options);
-
-				const iid = shim.setInterval(() => {
-					if (subProcess && subProcess.pid) {
-						this.logger().debug(`Started editor with PID ${subProcess.pid}`);
-						shim.clearInterval(iid);
-						resolve(null);
-					}
-				}, 100);
-
-				subProcess.on('error', (error: any) => {
-					shim.clearInterval(iid);
-					reject(wrapError(error));
-				});
-			} catch (error) {
-				throw wrapError(error);
-			}
-		});
-	}
-
-	async openAndWatch(note: NoteEntity) {
+	public async openAndWatch(note: NoteEntity) {
 		if (!note || !note.id) {
 			this.logger().warn('ExternalEditWatcher: Cannot open note: ', note);
 			return;
@@ -285,13 +286,11 @@ export default class ExternalEditWatcher {
 		if (!filePath) return;
 		this.watch(filePath);
 
-		const cmd = this.textEditorCommand();
-		if (!cmd) {
-			this.bridge_().openExternal(`file://${filePath}`);
-		} else {
-			cmd.args.push(filePath);
-			await this.spawnCommand(cmd.path, cmd.args, { detached: true });
-		}
+		// A save made before Chokidar's initial scan completes is folded into its "add" event,
+		// which we ignore, so the change would be lost.
+		await this.watcherReady_;
+
+		await openFileWithExternalEditor(filePath, this.bridge_());
 
 		this.dispatch({
 			type: 'NOTE_FILE_WATCHER_ADD',
@@ -301,12 +300,18 @@ export default class ExternalEditWatcher {
 		this.logger().info(`ExternalEditWatcher: Started watching ${filePath}`);
 	}
 
-	async stopWatching(noteId: string) {
+	// Without a flush, a pending change finds the file removed below and is dropped.
+	public async stopWatching(noteId: string, flushPendingChanges = true) {
 		if (!noteId) return;
+
+		if (flushPendingChanges) await this.changeEventQueue_.processAllNow();
 
 		const filePath = this.noteIdToFilePath_(noteId);
 		if (this.watcher_) this.watcher_.unwatch(filePath);
 		await shim.fsDriver().remove(filePath);
+
+		this.lastNoteContentHash_.delete(noteId);
+		this.skipNextChangeEvent_.delete(noteId);
 		this.dispatch({
 			type: 'NOTE_FILE_WATCHER_REMOVE',
 			id: noteId,
@@ -314,7 +319,9 @@ export default class ExternalEditWatcher {
 		this.logger().info(`ExternalEditWatcher: Stopped watching ${filePath}`);
 	}
 
-	async stopWatchingAll() {
+	public async stopWatchingAll() {
+		await this.changeEventQueue_.processAllNow();
+
 		const filePaths = this.watchedFiles();
 		for (let i = 0; i < filePaths.length; i++) {
 			await shim.fsDriver().remove(filePaths[i]);
@@ -322,13 +329,16 @@ export default class ExternalEditWatcher {
 
 		if (this.watcher_) this.watcher_.close();
 		this.watcher_ = null;
+		this.watcherReady_ = null;
+		this.skipNextChangeEvent_.clear();
+		this.lastNoteContentHash_.clear();
 		this.logger().info('ExternalEditWatcher: Stopped watching all files');
 		this.dispatch({
 			type: 'NOTE_FILE_WATCHER_CLEAR',
 		});
 	}
 
-	async updateNoteFile(note: NoteEntity) {
+	public async updateNoteFile(note: NoteEntity) {
 		if (!this.noteIsWatched(note)) return;
 
 		if (!note || !note.id) {
@@ -340,12 +350,12 @@ export default class ExternalEditWatcher {
 
 		// When the note file is updated programmatically, we skip the next change event to
 		// avoid update loops. We only want to listen to file changes made by the user.
-		this.skipNextChangeEvent_[note.id] = true;
+		this.skipNextChangeEvent_.set(note.id, true);
 
 		await this.writeNoteToFile_(note);
 	}
 
-	async writeNoteToFile_(note: NoteEntity) {
+	private async writeNoteToFile_(note: NoteEntity) {
 		if (!note || !note.id) {
 			this.logger().warn('ExternalEditWatcher: Cannot update note file: ', note);
 			return null;
@@ -353,7 +363,10 @@ export default class ExternalEditWatcher {
 
 		const filePath = this.noteIdToFilePath_(note.id);
 		const noteContent = await Note.serializeForEdit(note);
+
 		await shim.fsDriver().writeFile(filePath, noteContent, 'utf-8');
+		this.lastNoteContentHash_.set(note.id, hashNoteContent(noteContent));
+
 		return filePath;
 	}
 }

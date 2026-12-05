@@ -6,6 +6,26 @@ const Synchronizer = require('./Synchronizer').default;
 const { FileApiDriverAmazonS3 } = require('./file-api-driver-amazon-s3.js');
 const { S3Client, HeadBucketCommand } = require('@aws-sdk/client-s3');
 
+const newS3Client = options => {
+	const api = new S3Client(options);
+	// Browser HEAD responses may have a null body, which AWS SDK 3.296.0 does not handle.
+	api.middlewareStack.addRelativeTo(
+		next => async args => {
+			const { response } = await next(args);
+			if (response.body === null || response.body === undefined) response.body = new Uint8Array();
+			return { response };
+		},
+		{
+			name: 'nullFetchResponseBodyMiddleware',
+			toMiddleware: 'deserializerMiddleware',
+			relation: 'after',
+			step: 'deserialize',
+			override: true,
+		},
+	);
+	return api;
+};
+
 class SyncTargetAmazonS3 extends BaseSyncTarget {
 	static id() {
 		return 8;
@@ -25,7 +45,7 @@ class SyncTargetAmazonS3 extends BaseSyncTarget {
 	}
 
 	static label() {
-		return `${_('S3')} (Beta)`;
+		return _('S3');
 	}
 
 	static description() {
@@ -33,6 +53,10 @@ class SyncTargetAmazonS3 extends BaseSyncTarget {
 	}
 
 	async isAuthenticated() {
+		return true;
+	}
+
+	static requiresPassword() {
 		return true;
 	}
 
@@ -52,13 +76,14 @@ class SyncTargetAmazonS3 extends BaseSyncTarget {
 			UseArnRegion: true, // override the request region with the region inferred from requested resource's ARN.
 			forcePathStyle: Setting.value('sync.8.forcePathStyle'), // Older implementations may not support more modern access, so we expose this to allow people the option to toggle.
 			endpoint: Setting.value('sync.8.url'),
+			ignoreTlsErrors: Setting.value('net.ignoreTlsErrors'),
 		};
 	}
 
 	api() {
 		if (this.api_) return this.api_;
 
-		this.api_ = new S3Client(this.s3AuthParameters());
+		this.api_ = newS3Client(this.s3AuthParameters());
 
 		// There is a bug with auto skew correction in aws-sdk-js-v3
 		// and this attempts to remove the skew correction for all calls.
@@ -83,9 +108,10 @@ class SyncTargetAmazonS3 extends BaseSyncTarget {
 			UseArnRegion: true, // override the request region with the region inferred from requested resource's ARN.
 			forcePathStyle: options.forcePathStyle(),
 			endpoint: options.url(),
+			ignoreTlsErrors: options.ignoreTlsErrors(),
 		};
 
-		const api = new S3Client(apiOptions);
+		const api = newS3Client(apiOptions);
 		const driver = new FileApiDriverAmazonS3(api, SyncTargetAmazonS3.s3BucketName());
 		const fileApi = new FileApi('', driver);
 		fileApi.setSyncTargetId(syncTargetId);
@@ -98,21 +124,21 @@ class SyncTargetAmazonS3 extends BaseSyncTarget {
 	// We could implement that here, but the above workaround saves some code.
 
 	static async checkConfig(options) {
-		const fileApi = await SyncTargetAmazonS3.newFileApi_(SyncTargetAmazonS3.id(), options);
-		fileApi.requestRepeatCount_ = 0;
-
 		const output = {
 			ok: false,
 			errorMessage: '',
 		};
 		try {
+			const fileApi = await SyncTargetAmazonS3.newFileApi_(SyncTargetAmazonS3.id(), options);
+			fileApi.requestRepeatCount_ = 0;
+
 			const headBucketReq = new Promise((resolve, reject) => {
 				fileApi.driver().api().send(
 
 					new HeadBucketCommand({
 						Bucket: options.path(),
-					}),(err, response) => {
-						if (err) reject(err);
+					}), (error, response) => {
+						if (error) reject(error);
 						else resolve(response);
 					});
 			});

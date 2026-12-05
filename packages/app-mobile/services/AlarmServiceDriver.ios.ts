@@ -1,16 +1,16 @@
 import { Notification } from '@joplin/lib/models/Alarm';
-import Logger from '@joplin/lib/Logger';
-const PushNotificationIOS = require('@react-native-community/push-notification-ios').default;
+import Logger from '@joplin/utils/Logger';
+import PushNotificationIOS, { NotificationRequest, PushNotification, PushNotificationPermissions } from '@react-native-community/push-notification-ios';
 
 export default class AlarmServiceDriver {
 
 	private hasPermission_: boolean = null;
-	private inAppNotificationHandler_: any = null;
+	private inAppNotificationHandler_: ((id: string)=> void) = null;
 	private logger_: Logger;
 
-	constructor(logger: Logger) {
+	public constructor(logger: Logger) {
 		this.logger_ = logger;
-		PushNotificationIOS.addEventListener('localNotification', (instance: any) => {
+		PushNotificationIOS.addEventListener('localNotification', (instance: PushNotification & { _data?: { id?: string } }) => {
 			if (!this.inAppNotificationHandler_) return;
 
 			if (!instance || !instance._data || !instance._data.id) {
@@ -23,25 +23,25 @@ export default class AlarmServiceDriver {
 		});
 	}
 
-	hasPersistentNotifications() {
+	public hasPersistentNotifications() {
 		return true;
 	}
 
-	notificationIsSet() {
+	public notificationIsSet() {
 		throw new Error('Available only for non-persistent alarms');
 	}
 
-	setInAppNotificationHandler(v: any) {
+	public setInAppNotificationHandler(v: (id: string)=> void) {
 		this.inAppNotificationHandler_ = v;
 	}
 
-	async hasPermissions(perm: any = null) {
-		if (perm !== null) return perm.alert && perm.badge && perm.sound;
+	public async hasPermissions(perm: PushNotificationPermissions = null): Promise<boolean> {
+		if (perm !== null) return !!(perm.alert && perm.badge && perm.sound);
 
 		if (this.hasPermission_ !== null) return this.hasPermission_;
 
-		return new Promise((resolve) => {
-			PushNotificationIOS.checkPermissions(async (perm: any) => {
+		return new Promise<boolean>((resolve) => {
+			PushNotificationIOS.checkPermissions(async (perm: PushNotificationPermissions) => {
 				const ok = await this.hasPermissions(perm);
 				this.hasPermission_ = ok;
 				resolve(ok);
@@ -49,37 +49,37 @@ export default class AlarmServiceDriver {
 		});
 	}
 
-	async requestPermissions() {
-		const options: any = {
-			alert: 1,
-			badge: 1,
-			sound: 1,
+	public async requestPermissions() {
+		const options: PushNotificationPermissions = {
+			alert: true,
+			badge: true,
+			sound: true,
 		};
 		const newPerm = await PushNotificationIOS.requestPermissions(options);
 		this.hasPermission_ = null;
 		return this.hasPermissions(newPerm);
 	}
 
-	async clearNotification(id: number) {
+	public async clearNotification(id: number) {
 		PushNotificationIOS.cancelLocalNotifications({ id: `${id}` });
 	}
 
-	async scheduleNotification(notification: Notification) {
+	public async scheduleNotification(notification: Notification) {
 		if (!(await this.hasPermissions())) {
 			const ok = await this.requestPermissions();
 			if (!ok) return;
 		}
 
 		// ID must be a string and userInfo must be supplied otherwise cancel won't work
-		const iosNotification: any = {
+		const iosNotification: NotificationRequest = {
 			id: `${notification.id}`,
-			alertTitle: notification.title,
-			fireDate: notification.date.toISOString(),
+			title: notification.title,
+			fireDate: notification.date,
 			userInfo: { id: `${notification.id}` },
 		};
 
-		if ('body' in notification) iosNotification.alertBody = notification.body;
+		if ('body' in notification) iosNotification.body = notification.body;
 
-		PushNotificationIOS.scheduleLocalNotification(iosNotification);
+		PushNotificationIOS.addNotificationRequest(iosNotification);
 	}
 }

@@ -3,32 +3,42 @@ import Setting from '@joplin/lib/models/Setting';
 import SyncTargetRegistry from '@joplin/lib/SyncTargetRegistry';
 import MigrationHandler from '@joplin/lib/services/synchronizer/MigrationHandler';
 import ResourceFetcher from '@joplin/lib/services/ResourceFetcher';
-import Synchronizer from '@joplin/lib/Synchronizer';
+import Synchronizer, { SyncStartOptions } from '@joplin/lib/Synchronizer';
 import { masterKeysWithoutPassword } from '@joplin/lib/services/e2ee/utils';
-const { BaseCommand } = require('./base-command.js');
-const { app } = require('./app.js');
-const { OneDriveApiNodeUtils } = require('@joplin/lib/onedrive-api-node-utils.js');
-const { reg } = require('@joplin/lib/registry.js');
+import { appTypeToLockType } from '@joplin/lib/services/synchronizer/LockHandler';
+import BaseCommand from './base-command';
+import app from './app';
+import { OneDriveApiNodeUtils } from '@joplin/lib/onedrive-api-node-utils';
+import { reg } from '@joplin/lib/registry';
 const { cliUtils } = require('./cli-utils.js');
 const md5 = require('md5');
-const locker = require('proper-lockfile');
-const fs = require('fs-extra');
+import * as locker from 'proper-lockfile';
+import { pathExists, writeFile } from 'fs-extra';
+import { checkIfLoginWasSuccessful, generateApplicationConfirmUrl } from '@joplin/lib/services/joplinCloudUtils';
+import Logger from '@joplin/utils/Logger';
+import { uuidgen } from '@joplin/lib/uuid';
+import ShareService from '@joplin/lib/services/share/ShareService';
+import SyncTargetOneDrive from '@joplin/lib/SyncTargetOneDrive';
+import SyncTargetDropbox from '@joplin/lib/SyncTargetDropbox';
+import { heldBackItemsToConfirm, heldBackItemToLine, loadPlaintextUploadHeldBackItemGroups, plaintextUploadBannerMessage, plaintextUploadFaqUrl, PlaintextUploadReason } from '@joplin/lib/services/synchronizer/utils/plaintextUploadHeldBackItems';
+
+const logger = Logger.create('command-sync');
 
 class Command extends BaseCommand {
 
 	private syncTargetId_: number = null;
-	private releaseLockFn_: Function = null;
-	private oneDriveApiUtils_: any = null;
+	private releaseLockFn_: ()=> Promise<void> = null;
+	private oneDriveApiUtils_: OneDriveApiNodeUtils | null = null;
 
-	usage() {
+	public usage() {
 		return 'sync';
 	}
 
-	description() {
+	public description() {
 		return _('Synchronises with remote storage.');
 	}
 
-	options() {
+	public options() {
 		return [
 			['--target <target>', _('Sync to provided target (defaults to sync.target config value)')],
 			['--upgrade', _('Upgrade the sync target to the latest version.')],
@@ -36,42 +46,24 @@ class Command extends BaseCommand {
 		];
 	}
 
-	static lockFile(filePath: string): Promise<Function> {
-		return new Promise((resolve, reject) => {
-			locker.lock(filePath, { stale: 1000 * 60 * 5 }, (error: any, release: any) => {
-				if (error) {
-					reject(error);
-					return;
-				}
-
-				resolve(release);
-			});
-		});
+	private static async lockFile(filePath: string) {
+		return locker.lock(filePath, { stale: 1000 * 60 * 5 });
 	}
 
-	static isLocked(filePath: string) {
-		return new Promise((resolve, reject) => {
-			locker.check(filePath, (error: any, isLocked: boolean) => {
-				if (error) {
-					reject(error);
-					return;
-				}
-
-				resolve(isLocked);
-			});
-		});
+	private static async isLocked(filePath: string) {
+		return locker.check(filePath);
 	}
 
-	async doAuth() {
+	public async doAuth() {
 		const syncTarget = reg.syncTarget(this.syncTargetId_);
 		const syncTargetMd = SyncTargetRegistry.idToMetadata(this.syncTargetId_);
 
 		if (this.syncTargetId_ === 3 || this.syncTargetId_ === 4) {
 			// OneDrive
-			this.oneDriveApiUtils_ = new OneDriveApiNodeUtils(syncTarget.api());
+			this.oneDriveApiUtils_ = new OneDriveApiNodeUtils((syncTarget as SyncTargetOneDrive).api());
 			const auth = await this.oneDriveApiUtils_.oauthDance({
-				log: (...s: any[]) => {
-					return this.stdout(...s);
+				log: (s: string) => {
+					return this.stdout(s);
 				},
 			});
 			this.oneDriveApiUtils_ = null;
@@ -85,7 +77,7 @@ class Command extends BaseCommand {
 			return true;
 		} else if (syncTargetMd.name === 'dropbox') {
 			// Dropbox
-			const api = await syncTarget.api();
+			const api = await (syncTarget as SyncTargetDropbox).api();
 			const loginUrl = api.loginUrl();
 			this.stdout(_('To allow Joplin to synchronise with Dropbox, please follow the steps below:'));
 			this.stdout(_('Step 1: Open this URL in your browser to authorise the application:'));
@@ -100,29 +92,56 @@ class Command extends BaseCommand {
 			Setting.setValue(`sync.${this.syncTargetId_}.auth`, response.access_token);
 			api.setAuthToken(response.access_token);
 			return true;
+		} else if (syncTargetMd.name === 'joplinCloud') {
+			const applicationAuthId = uuidgen();
+			const checkForCredentials = async () => {
+				try {
+					const applicationAuthUrl = `${Setting.value('sync.10.path')}/api/application_auth/${applicationAuthId}`;
+					const response = await checkIfLoginWasSuccessful(applicationAuthUrl);
+					if (response && response.success) {
+						return response;
+					}
+					return null;
+				} catch (error) {
+					logger.error(error);
+					throw error;
+				}
+			};
+
+			this.stdout(_('To allow Joplin to synchronise with Joplin Cloud, please login using this URL:'));
+
+			const confirmUrl = `${Setting.value('sync.10.website')}/applications/${applicationAuthId}/confirm`;
+			const urlWithClient = await generateApplicationConfirmUrl(confirmUrl);
+			this.stdout(urlWithClient);
+
+			const authorized = await this.prompt(_('Have you authorised the application login in the above URL?'), { booleanAnswerDefault: 'y' });
+			if (!authorized) return false;
+			const result = await checkForCredentials();
+			if (!result) return false;
+			return true;
 		}
 
-		this.stdout(_('Not authentified with %s. Please provide any missing credentials.', syncTargetMd.label));
+		this.stdout(_('Not authenticated with %s. Please provide any missing credentials.', syncTargetMd.label));
 		return false;
 	}
 
-	cancelAuth() {
+	public cancelAuth() {
 		if (this.oneDriveApiUtils_) {
 			this.oneDriveApiUtils_.cancelOAuthDance();
 			return;
 		}
 	}
 
-	doingAuth() {
+	public doingAuth() {
 		return !!this.oneDriveApiUtils_;
 	}
 
-	async action(args: any) {
+	public async action(args: { options: { useLock?: number; target?: number; upgrade?: boolean } }) {
 		this.releaseLockFn_ = null;
 
 		// Lock is unique per profile/database
 		const lockFilePath = `${require('os').tmpdir()}/synclock_${md5(escape(Setting.value('profileDir')))}`; // https://github.com/pvorb/node-md5/issues/41
-		if (!(await fs.pathExists(lockFilePath))) await fs.writeFile(lockFilePath, 'synclock');
+		if (!(await pathExists(lockFilePath))) await writeFile(lockFilePath, 'synclock');
 
 		const useLock = args.options.useLock !== 0;
 
@@ -132,7 +151,7 @@ class Command extends BaseCommand {
 
 				this.releaseLockFn_ = await Command.lockFile(lockFilePath);
 			} catch (error) {
-				if (error.code == 'ELOCKED') {
+				if (error.code === 'ELOCKED') {
 					const msg = _('Lock file is already being hold. If you know that no synchronisation is taking place, you may delete the lock file at "%s" and resume the operation.', error.file);
 					this.stdout(msg);
 					return;
@@ -141,10 +160,10 @@ class Command extends BaseCommand {
 			}
 		}
 
-		const cleanUp = () => {
+		const cleanUp = async () => {
 			cliUtils.redrawDone();
 			if (this.releaseLockFn_) {
-				this.releaseLockFn_();
+				await this.releaseLockFn_();
 				this.releaseLockFn_ = null;
 			}
 		};
@@ -165,14 +184,10 @@ class Command extends BaseCommand {
 
 			const sync = await syncTarget.synchronizer();
 
-			const options: any = {
-				onProgress: (report: any) => {
+			const options: SyncStartOptions = {
+				onProgress: (report) => {
 					const lines = Synchronizer.reportToLines(report);
 					if (lines.length) cliUtils.redraw(lines.join(' '));
-				},
-				onMessage: (msg: string) => {
-					cliUtils.redrawDone();
-					this.stdout(msg);
 				},
 			};
 
@@ -188,8 +203,8 @@ class Command extends BaseCommand {
 						sync.api(),
 						reg.db(),
 						sync.lockHandler(),
-						Setting.value('appType'),
-						Setting.value('clientId')
+						appTypeToLockType(Setting.value('appType')),
+						Setting.value('clientId'),
 					);
 
 					migrationHandler.setLogger(cliUtils.stdoutLogger(this.stdout.bind(this)));
@@ -209,6 +224,10 @@ class Command extends BaseCommand {
 				return cleanUp();
 			}
 
+			// Refresh share invitations -- if running without a GUI, some of the
+			// maintenance tasks may otherwise be skipped.
+			await ShareService.instance().maintenance();
+
 			this.stdout(_('Starting synchronisation...'));
 
 			const contextKey = `sync.${this.syncTargetId_}.context`;
@@ -221,11 +240,17 @@ class Command extends BaseCommand {
 				const newContext = await sync.start(options);
 				Setting.setValue(contextKey, JSON.stringify(newContext));
 			} catch (error) {
-				if (error.code == 'alreadyStarted') {
+				if (error.code === 'alreadyStarted') {
 					this.stdout(error.message);
 				} else {
 					throw error;
 				}
+			}
+
+			if (app().store().getState().mustResolveE2eeEnabledConflict) {
+				this.stdout(
+					_('Encryption has been disabled remotely: Run either "%s" (to disable encryption) or "%s" (to keep encryption enabled)', 'e2ee disable', 'e2ee re-enable'),
+				);
 			}
 
 			// When using the tool in command line mode, the ResourceFetcher service is
@@ -237,12 +262,14 @@ class Command extends BaseCommand {
 				await ResourceFetcher.instance().waitForAllFinished();
 			}
 
+			await this.printPlaintextUploadHeldBackItems();
+
 			const noPasswordMkIds = await masterKeysWithoutPassword();
 			if (noPasswordMkIds.length) this.stdout(`/!\\ ${_('Your password is needed to decrypt some of your data. Type `:e2ee decrypt` to set it.')}`);
 
 			await app().refreshCurrentFolder();
 		} catch (error) {
-			cleanUp();
+			await cleanUp();
 			throw error;
 		}
 
@@ -252,10 +279,28 @@ class Command extends BaseCommand {
 			app().gui().maximizeConsole();
 		}
 
-		cleanUp();
+		await cleanUp();
 	}
 
-	async cancel() {
+	private async printPlaintextUploadHeldBackItems() {
+		const groups = await loadPlaintextUploadHeldBackItemGroups(this.syncTargetId_, ShareService.instance().shares);
+		const items = groups
+			.filter(group => group.reason !== PlaintextUploadReason.None)
+			.flatMap(group => group.items.map(item => ({ item, group })));
+		if (!items.length) return;
+
+		const maxListedItems = 10;
+		const lines = [`/!\\ ${plaintextUploadBannerMessage(heldBackItemsToConfirm(groups).length)}`];
+		for (const { item, group } of items.slice(0, maxListedItems)) {
+			lines.push(`  ${heldBackItemToLine(item)}: ${group.label}`);
+		}
+		if (items.length > maxListedItems) lines.push(`  ${_('...and %d more', items.length - maxListedItems)}`);
+		lines.push(_('To upload them, run "%s". Only do this if you use published notes or unencrypted shared notebooks.', 'config encryption.allowUnencryptedUploads true'));
+		lines.push(_('See %s for more information.', plaintextUploadFaqUrl));
+		this.stdout(lines.join('\n'));
+	}
+
+	public async cancel() {
 		if (this.doingAuth()) {
 			this.cancelAuth();
 			return;
@@ -273,14 +318,14 @@ class Command extends BaseCommand {
 			const sync = await syncTarget.synchronizer();
 			if (sync) await sync.cancel();
 		} else {
-			if (this.releaseLockFn_) this.releaseLockFn_();
+			if (this.releaseLockFn_) await this.releaseLockFn_();
 			this.releaseLockFn_ = null;
 		}
 
 		this.syncTargetId_ = null;
 	}
 
-	cancellable() {
+	public cancellable() {
 		return true;
 	}
 }

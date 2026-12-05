@@ -1,13 +1,14 @@
 import InteropService_Exporter_Md from './InteropService_Exporter_Md';
-import BaseModel from '../../BaseModel';
-import Note from '../../models/Note';
+import BaseModel, { ModelType } from '../../BaseModel';
 import NoteTag from '../../models/NoteTag';
 import Tag from '../../models/Tag';
-import time from '../../time';
-import { NoteEntity } from '../database/types';
-import { MdFrontMatterExport } from './types';
-
+import shim from '../../shim';
+import { FolderIcon, FolderIconType, NoteEntity } from '../database/types';
+import { serialize } from '../../utils/frontMatter';
+import Logger from '@joplin/utils/Logger';
 import * as yaml from 'js-yaml';
+
+const logger = Logger.create('InteropService_Exporter_Md_frontmatter');
 
 interface NoteTagContext {
 	noteTags: Record<string, string[]>;
@@ -19,26 +20,9 @@ interface TagContext {
 
 interface FrontMatterContext extends NoteTagContext, TagContext {}
 
-// There is a special case (negative numbers) where the yaml library will force quotations
-// These need to be stripped
-function trimQuotes(rawOutput: string): string {
-	return rawOutput.split('\n').map(line => {
-		const index = line.indexOf(': \'-');
-		if (index >= 0) {
-			// The plus 2 eats the : and space characters
-			const start = line.substring(0, index + 2);
-			//  The plus 3 eats the quote character
-			const end = line.substring(index + 3, line.length - 1);
-			return start + end;
-		}
-		return line;
-	}).join('\n');
-}
-
-export const fieldOrder = ['title', 'updated', 'created', 'source', 'author', 'latitude', 'longitude', 'altitude', 'completed?', 'due', 'tags'];
-
 export default class InteropService_Exporter_Md_frontmatter extends InteropService_Exporter_Md {
 
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Matches parent class signature (InteropService_Exporter_Md.prepareForProcessingItemType)
 	public async prepareForProcessingItemType(itemType: number, itemsToExport: any[]) {
 		await super.prepareForProcessingItemType(itemType, itemsToExport);
 
@@ -84,72 +68,56 @@ export default class InteropService_Exporter_Md_frontmatter extends InteropServi
 		}
 	}
 
-	private convertDate(datetime: number): string {
-		return time.unixMsToRfc3339Sec(datetime);
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Matches parent class signature
+	public async processItem(itemType: number, item: any) {
+		await super.processItem(itemType, item);
+
+		// Write _folder.yml with folder icon when processing a folder
+		if (item.type_ === ModelType.Folder && item.icon) {
+			try {
+				const icon: FolderIcon = JSON.parse(item.icon);
+				const dirPath = `${this.destDir_}/${await this.makeDirPath_(item)}`;
+				const iconObj = this.serializeFolderIcon(icon);
+				if (iconObj) {
+					const metadataPath = `${dirPath}_folder.yml`;
+					const yamlContent = yaml.dump({ icon: iconObj }, { noCompatMode: true, schema: yaml.FAILSAFE_SCHEMA });
+					await shim.fsDriver().writeFile(metadataPath, yamlContent, 'utf-8');
+				}
+			} catch (e) {
+				logger.warn(`Failed to export folder icon for folder ${item.id}:`, e);
+			}
+		}
 	}
 
-	private extractMetadata(note: NoteEntity) {
-		const md: MdFrontMatterExport = {};
-		// Every variable needs to be converted seperately, so they will be handles in groups
-		//
-		// title
-		if (note.title) { md['title'] = note.title; }
-
-		// source, author
-		if (note.source_url) { md['source'] = note.source_url; }
-		if (note.author) { md['author'] = note.author; }
-
-		// locations
-		// non-strict inequality is used here to interpret the location strings
-		// as numbers i.e 0.000000 is the same as 0.
-		// This is necessary because these fields are officially numbers, but often
-		// contain strings.
-		if (note.latitude != 0 || note.longitude != 0 || note.altitude != 0) {
-			md['latitude'] = note.latitude;
-			md['longitude'] = note.longitude;
-			md['altitude'] = note.altitude;
+	private serializeFolderIcon(icon: FolderIcon): Record<string, string> | null {
+		switch (icon.type) {
+		case FolderIconType.Emoji:
+			if (!icon.emoji) return null;
+			return { type: 'emoji', emoji: icon.emoji };
+		case FolderIconType.FontAwesome:
+			if (!icon.name) return null;
+			return { type: 'fontawesome', name: icon.name };
+		case FolderIconType.DataUrl:
+			if (!icon.dataUrl) return null;
+			return { type: 'dataurl', dataurl: icon.dataUrl };
+		default: {
+			const exhaustivenessCheck: never = icon.type;
+			throw new Error(`Unknown folder icon type: ${exhaustivenessCheck}`);
 		}
-
-		// todo
-		if (note.is_todo) {
-			// boolean is not support by the yaml FAILSAFE_SCHEMA
-			md['completed?'] = note.todo_completed ? 'yes' : 'no';
 		}
-		if (note.todo_due) { md['due'] = this.convertDate(note.todo_due); }
-
-		// time
-		if (note.user_updated_time) { md['updated'] = this.convertDate(note.user_updated_time); }
-		if (note.user_created_time) { md['created'] = this.convertDate(note.user_created_time); }
-
-		// tags
-		const context: FrontMatterContext = this.context();
-		if (context.noteTags[note.id]) {
-			const tagIds = context.noteTags[note.id];
-			const tags = tagIds.map((id: string) => context.tagTitles[id]).sort();
-			md['tags'] = tags;
-		}
-
-		// This guarentees that fields will always be ordered the same way
-		// which can be useful if users are using this for generating diffs
-		const sort = (a: string, b: string) => {
-			return fieldOrder.indexOf(a) - fieldOrder.indexOf(b);
-		};
-
-		// The FAILSAFE_SCHEMA along with noCompatMode allows this to export strings that look
-		// like numbers (or yes/no) without the added '' quotes around the text
-		const rawOutput = yaml.dump(md, { sortKeys: sort, noCompatMode: true, schema: yaml.FAILSAFE_SCHEMA });
-		// The additional trimming is the unfortunate result of the yaml library insisting on
-		// quoting negative numbers.
-		// For now the trimQuotes function only trims quotes associated with a negative number
-		// but it can be extended to support more special cases in the future if necessary.
-		return trimQuotes(rawOutput);
 	}
-
 
 	protected async getNoteExportContent_(modNote: NoteEntity) {
-		const noteContent = await Note.replaceResourceInternalToExternalLinks(await Note.serialize(modNote, ['body']));
-		const metadata = this.extractMetadata(modNote);
-		return `---\n${metadata}---\n\n${noteContent}`;
+		let tagTitles: string[] = [];
+		const context: FrontMatterContext = this.context();
+		if (context.noteTags[modNote.id]) {
+			const tagIds = context.noteTags[modNote.id];
+			// In some cases a NoteTag can still exist, while the Tag does not. In this case, tagTitles
+			// for that tagId will return undefined, which can't be handled by the yaml library (issue #7782)
+			tagTitles = tagIds.map((id: string) => context.tagTitles[id]).filter(e => !!e).sort();
+		}
+
+		return serialize(modNote, tagTitles);
 	}
 
 }

@@ -4,13 +4,15 @@ import ToolbarBase from '../../../ToolbarBase';
 import { utils as pluginUtils } from '@joplin/lib/services/plugins/reducer';
 import { connect } from 'react-redux';
 import { AppState } from '../../../../app.reducer';
-import ToolbarButtonUtils, { ToolbarButtonInfo } from '@joplin/lib/services/commands/ToolbarButtonUtils';
+import ToolbarButtonUtils, { ToolbarItem } from '@joplin/lib/services/commands/ToolbarButtonUtils';
 import stateToWhenClauseContext from '../../../../services/commands/stateToWhenClauseContext';
-const { buildStyle } = require('@joplin/lib/theme');
+import { _ } from '@joplin/lib/locale';
+import { buildStyle } from '@joplin/lib/theme';
 
 interface ToolbarProps {
 	themeId: number;
-	toolbarButtonInfos: ToolbarButtonInfo[];
+	toolbarButtonInfos: ToolbarItem[];
+	disabled?: boolean;
 }
 
 function styles_(props: ToolbarProps) {
@@ -28,11 +30,24 @@ const toolbarButtonUtils = new ToolbarButtonUtils(CommandService.instance());
 
 function Toolbar(props: ToolbarProps) {
 	const styles = styles_(props);
-	return <ToolbarBase style={styles.root} items={props.toolbarButtonInfos} />;
+	return (
+		<ToolbarBase
+			id="CodeMirrorToolbar"
+			style={styles.root}
+			scrollable={true}
+			items={props.toolbarButtonInfos}
+			disabled={!!props.disabled}
+			aria-label={_('Editor actions')}
+		/>
+	);
 }
 
-const mapStateToProps = (state: AppState) => {
-	const whenClauseContext = stateToWhenClauseContext(state);
+interface ConnectProps {
+	windowId: string;
+}
+
+const mapStateToProps = (state: AppState, connectProps: ConnectProps) => {
+	const whenClauseContext = stateToWhenClauseContext(state, { windowId: connectProps.windowId });
 
 	const commandNames = [
 		'historyBackward',
@@ -43,6 +58,7 @@ const mapStateToProps = (state: AppState) => {
 		'textItalic',
 		'-',
 		'textLink',
+		'linkToNote',
 		'textCode',
 		'attachFile',
 		'-',
@@ -51,6 +67,8 @@ const mapStateToProps = (state: AppState) => {
 		'textCheckbox',
 		'textHeading',
 		'textHorizontalRule',
+		'textBlockQuote',
+		'editor.textTable',
 		'insertDateTime',
 		'toggleEditors',
 	].concat(pluginUtils.commandNamesFromViews(state.pluginService.plugins, 'editorToolbar'));

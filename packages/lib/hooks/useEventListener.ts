@@ -1,13 +1,16 @@
+import { type RefObject } from 'react';
 import shim from '../shim';
 const { useEffect, useRef } = shim.react();
 
+type EventHandler = (event: Event)=> void;
+
 function useEventListener(
-	eventName: any,
-	handler: any,
-	element?: any
+	eventName: string,
+	handler: EventHandler,
+	element?: RefObject<EventTarget | null>,
 ) {
 	// Create a ref that stores handler
-	const savedHandler = useRef();
+	const savedHandler = useRef<EventHandler | undefined>(undefined);
 
 	useEffect(() => {
 		// Define the listening target
@@ -25,7 +28,6 @@ function useEventListener(
 		const eventListener = (event: Event) => {
 			// eslint-disable-next-line no-extra-boolean-cast
 			if (!!savedHandler?.current) {
-				// @ts-ignore
 				savedHandler.current(event);
 			}
 		};

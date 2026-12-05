@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 
-export default function usePrevious(value: any, initialValue: any = null): any {
+export default function usePrevious<T>(value: T, initialValue: T = null): T {
 	const ref = useRef(initialValue);
 	useEffect(() => {
 		ref.current = value;

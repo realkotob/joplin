@@ -2,11 +2,12 @@ import { utils, CommandRuntime, CommandDeclaration, CommandContext } from '../se
 import { _ } from '../locale';
 import { reg } from '../registry';
 import Setting from '../models/Setting';
+import NavService from '../services/NavService';
 
 export const declaration: CommandDeclaration = {
 	name: 'synchronize',
 	label: () => _('Synchronise'),
-	iconName: 'fa-sync-alt',
+	iconName: 'ionicon sync',
 };
 
 // Note that this command actually acts as a toggle - it starts or cancels
@@ -35,7 +36,18 @@ export const runtime = (): CommandRuntime => {
 					return 'auth';
 				}
 
-				reg.logger().info('Not authentified with sync target - please check your credential.');
+				const error = new Error('Not authenticated with sync target - please check your credentials.');
+
+				utils.store.dispatch({
+					type: 'SYNC_REPORT_UPDATE',
+					report: { errors: [error] },
+				});
+
+				if (Setting.value('sync.target') === 11) {
+					await NavService.go('JoplinServerSamlLogin');
+				}
+
+				reg.logger().error(error);
 				return 'error';
 			}
 
@@ -43,13 +55,18 @@ export const runtime = (): CommandRuntime => {
 			try {
 				sync = await reg.syncTarget().synchronizer();
 			} catch (error) {
-				reg.logger().info('Could not acquire synchroniser:');
-				reg.logger().info(error);
+				reg.logger().error('Could not initialise synchroniser: ');
+				reg.logger().error(error);
+				error.message = `Could not initialise synchroniser: ${error.message}`;
+				utils.store.dispatch({
+					type: 'SYNC_REPORT_UPDATE',
+					report: { errors: [error] },
+				});
 				return 'error';
 			}
 
-			if (action == 'cancel') {
-				sync.cancel();
+			if (action === 'cancel') {
+				void sync.cancel();
 				return 'cancel';
 			} else {
 				void reg.scheduleSync(0);

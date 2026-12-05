@@ -10,6 +10,7 @@ interface FileApiOptions {
 	userContentPath(): string;
 	username(): string;
 	password(): string;
+	apiKey(): string;
 }
 
 export default class SyncTargetJoplinCloud extends BaseSyncTarget {
@@ -38,8 +39,39 @@ export default class SyncTargetJoplinCloud extends BaseSyncTarget {
 		return false;
 	}
 
-	public async isAuthenticated() {
+	public static supportsRecursiveLinkedNotes(): boolean {
+		// Not currently working:
+		// https://github.com/laurent22/joplin/pull/6661
+		// https://github.com/laurent22/joplin/pull/6600
+		return false;
+	}
+
+	public static override supportsShare(): boolean {
 		return true;
+	}
+
+	public async isAuthenticated() {
+		try {
+			const fileApi = await this.fileApi();
+			const api = fileApi.driver().api();
+			const sessionId = await api.sessionId();
+			return !!sessionId;
+		} catch (error) {
+			if (error.code === 403) {
+				return false;
+			}
+			throw error;
+		}
+	}
+
+	public authRouteName() {
+		return 'JoplinCloudLogin';
+	}
+
+	// While Joplin Cloud requires password, the new login method makes this
+	// information useless
+	public static requiresPassword() {
+		return false;
 	}
 
 	public async fileApi(): Promise<FileApi> {
@@ -58,6 +90,7 @@ export default class SyncTargetJoplinCloud extends BaseSyncTarget {
 			userContentPath: () => Setting.value('sync.10.userContentPath'),
 			username: () => Setting.value('sync.10.username'),
 			password: () => Setting.value('sync.10.password'),
+			apiKey: () => Setting.value('sync.10.apiKey'),
 		});
 	}
 

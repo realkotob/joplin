@@ -1,19 +1,27 @@
 #!/usr/bin/env node
 
+/* eslint-disable no-console */
+
+require('source-map-support').install();
+
 import * as fs from 'fs-extra';
 import * as path from 'path';
 import * as process from 'process';
-import validatePluginId from '@joplin/lib/services/plugins/utils/validatePluginId';
-import { execCommand2, resolveRelativePathWithinDir, gitPullTry, gitRepoCleanTry, gitRepoClean } from '@joplin/tools/tool-utils.js';
-import checkIfPluginCanBeAdded from './lib/checkIfPluginCanBeAdded';
+import { resolveRelativePathWithinDir, gitPullTry, gitRepoCleanTry, gitRepoClean } from '@joplin/tools/tool-utils.js';
 import updateReadme from './lib/updateReadme';
 import { NpmPackage } from './lib/types';
 import gitCompareUrl from './lib/gitCompareUrl';
 import commandUpdateRelease from './commands/updateRelease';
 import { isJoplinPluginPackage, readJsonFile } from './lib/utils';
-import { applyManifestOverrides, getObsoleteManifests, readManifestOverrides } from './lib/overrideUtils';
+import { applyManifestOverrides, getObsoleteManifests, getSupersededPackages, readManifestOverrides } from './lib/overrideUtils';
+import { execCommand } from '@joplin/utils';
+import validateUntrustedManifest from './lib/validateUntrustedManifest';
+import searchPlugins, { PackageInfo } from './lib/searchPlugins';
+import { PluginManifest } from '@joplin/lib/services/plugins/utils/types';
 
-function pluginInfoFromSearchResults(results: any[]): NpmPackage[] {
+type PluginManifests = Record<string, PluginManifest>;
+
+function pluginInfoFromSearchResults(results: PackageInfo[]): NpmPackage[] {
 	const output: NpmPackage[] = [];
 
 	for (const r of results) {
@@ -41,30 +49,28 @@ async function checkPluginRepository(dirPath: string, dryRun: boolean) {
 	chdir(previousDir);
 }
 
-async function extractPluginFilesFromPackage(existingManifests: any, workDir: string, packageName: string, destDir: string): Promise<any> {
+async function extractPluginFilesFromPackage(existingManifests: PluginManifests, workDir: string, packageName: string, destDir: string): Promise<PluginManifest> {
 	const previousDir = chdir(workDir);
 
-	await execCommand2(`npm install ${packageName} --save --ignore-scripts`, { showOutput: false });
+	await execCommand(`npm install ${packageName} --save --ignore-scripts`, { showStderr: false, showStdout: false });
 
 	const pluginDir = resolveRelativePathWithinDir(workDir, 'node_modules', packageName, 'publish');
 
+	if (!(await fs.pathExists(pluginDir))) throw new Error(`Could not find publish directory at ${pluginDir}`);
+
 	const files = await fs.readdir(pluginDir);
-	const manifestFilePath = path.resolve(pluginDir, files.find((f: any) => path.extname(f) === '.json'));
-	const pluginFilePath = path.resolve(pluginDir, files.find((f: any) => path.extname(f) === '.jpl'));
+	const manifestFilePath = path.resolve(pluginDir, files.find((f: string) => path.extname(f) === '.json'));
+	const pluginFilePath = path.resolve(pluginDir, files.find((f: string) => path.extname(f) === '.jpl'));
 
 	if (!(await fs.pathExists(manifestFilePath))) throw new Error(`Could not find manifest file at ${manifestFilePath}`);
 	if (!(await fs.pathExists(pluginFilePath))) throw new Error(`Could not find plugin file at ${pluginFilePath}`);
 
-	// At this point, we need to check the manifest ID as it's used in various
-	// places including as directory name and object key in manifests.json, so
-	// it needs to be correct. It's mostly for security reasons. The other
-	// manifest properties are checked when the plugin is loaded into the app.
-	const manifest = await readJsonFile(manifestFilePath);
-	validatePluginId(manifest.id);
-
+	const manifest = await readJsonFile<PluginManifest>(manifestFilePath);
 	manifest._npm_package_name = packageName;
 
-	checkIfPluginCanBeAdded(existingManifests, manifest);
+	// We need to validate the manifest to make sure the plugin author isn't
+	// trying to override an existing plugin, use an invalid ID, etc..
+	validateUntrustedManifest(manifest, existingManifests, { source: 'npm' });
 
 	const pluginDestDir = resolveRelativePathWithinDir(destDir, manifest.id);
 	await fs.mkdirp(pluginDestDir);
@@ -87,7 +93,7 @@ enum ProcessingActionType {
 	Update = 2,
 }
 
-function commitMessage(actionType: ProcessingActionType, manifest: any, previousManifest: any, npmPackage: NpmPackage, error: any): string {
+function commitMessage(actionType: ProcessingActionType, manifest: PluginManifest | null, previousManifest: PluginManifest | null, npmPackage: NpmPackage, error: Error | null): string {
 	const output: string[] = [];
 
 	if (!error) {
@@ -111,11 +117,11 @@ function pluginManifestsPath(repoDir: string): string {
 	return path.resolve(repoDir, 'manifests.json');
 }
 
-async function readManifests(repoDir: string): Promise<any> {
+async function readManifests(repoDir: string): Promise<PluginManifests> {
 	return readJsonFile(pluginManifestsPath(repoDir), {});
 }
 
-async function writeManifests(repoDir: string, manifests: any) {
+async function writeManifests(repoDir: string, manifests: PluginManifests) {
 	await fs.writeFile(pluginManifestsPath(repoDir), JSON.stringify(manifests, null, '\t'), 'utf8');
 }
 
@@ -130,29 +136,35 @@ function chdir(path: string): string {
 }
 
 async function processNpmPackage(npmPackage: NpmPackage, repoDir: string, dryRun: boolean) {
-	const tempDir = `${repoDir}/temp`;
-
-	await fs.mkdirp(tempDir);
-
 	const originalPluginManifests = await readManifests(repoDir);
 	const manifestOverrides = await readManifestOverrides(repoDir);
+	const supersededPackages = getSupersededPackages(manifestOverrides);
+
+	if (supersededPackages.includes(npmPackage.name)) {
+		console.log('Skipping superseded package', npmPackage.name);
+		return;
+	}
+
 	const obsoleteManifests = getObsoleteManifests(manifestOverrides);
-	const existingManifests = {
+	const existingManifests: PluginManifests = {
 		...originalPluginManifests,
 		...obsoleteManifests,
-	};
+	} as PluginManifests;
+
+	const tempDir = `${repoDir}/temp`;
+	await fs.mkdirp(tempDir);
 
 	const packageTempDir = `${tempDir}/packages`;
 
 	await fs.mkdirp(packageTempDir);
 	chdir(packageTempDir);
-	await execCommand2('npm init --yes --loglevel silent', { quiet: true });
+	await execCommand('npm init --yes --loglevel silent', { quiet: true });
 
 	let actionType: ProcessingActionType = ProcessingActionType.Update;
-	let manifests: any = {};
-	let manifest: any = {};
-	let error: any = null;
-	let previousManifest: any = null;
+	let manifests: PluginManifests = {};
+	let manifest: PluginManifest | null = null;
+	let error: Error | null = null;
+	let previousManifest: PluginManifest | null = null;
 
 	try {
 		const destDir = `${repoDir}/plugins/`;
@@ -192,8 +204,8 @@ async function processNpmPackage(npmPackage: NpmPackage, repoDir: string, dryRun
 
 	if (!dryRun) {
 		if (!(await gitRepoClean())) {
-			await execCommand2('git add -A', { showOutput: false });
-			await execCommand2(['git', 'commit', '-m', commitMessage(actionType, manifest, previousManifest, npmPackage, error)], { showOutput: false });
+			await execCommand('git add -A', { showStdout: false });
+			await execCommand(['git', 'commit', '-m', commitMessage(actionType, manifest, previousManifest, npmPackage, error)], { showStdout: false });
 		} else {
 			console.info('Nothing to commit');
 		}
@@ -219,15 +231,14 @@ async function commandBuild(args: CommandBuildArgs) {
 	if (!dryRun) {
 		if (!(await gitRepoClean())) {
 			console.info('Updating README...');
-			await execCommand2('git add -A', { showOutput: true });
-			await execCommand2('git commit -m "Update README"', { showOutput: true });
+			await execCommand('git add -A');
+			await execCommand('git commit -m "Update README"');
 		}
 	}
 
 	chdir(previousDir);
 
-	const searchResults = (await execCommand2('npm search joplin-plugin --searchlimit 5000 --json', { showOutput: false })).trim();
-	const npmPackages = pluginInfoFromSearchResults(JSON.parse(searchResults));
+	const npmPackages = pluginInfoFromSearchResults(await searchPlugins());
 
 	for (const npmPackage of npmPackages) {
 		await processNpmPackage(npmPackage, repoDir, dryRun);
@@ -237,50 +248,150 @@ async function commandBuild(args: CommandBuildArgs) {
 		await commandUpdateRelease(args);
 
 		if (!(await gitRepoClean())) {
-			await execCommand2('git add -A', { showOutput: true });
-			await execCommand2('git commit -m "Update stats"', { showOutput: true });
+			await execCommand('git add -A');
+			await execCommand('git commit -m "Update stats"');
 		}
 
-		await execCommand2('git push');
+		await execCommand('git push');
 	}
 }
 
 async function commandVersion() {
-	const p = await readJsonFile(path.resolve(__dirname, 'package.json'));
-	console.info(`Version ${p.version}`);
+	const paths = [
+		path.resolve(__dirname, 'package.json'),
+		path.resolve(__dirname, '..', 'package.json'),
+	];
+
+	for (const p of paths) {
+		try {
+			const info = await readJsonFile<{ version: string }>(p);
+			console.info(`Version ${info.version}`);
+			return;
+		} catch (error) {
+			// Try the next path
+		}
+	}
+
+	throw new Error(`Cannot find package.json in any of these paths: ${JSON.stringify(paths)}`);
 }
 
-async function main() {
-	const scriptName: string = 'plugin-repo-cli';
+interface CommandPublishPluginArgs {
+	pluginRepoDir: string;
+	manifestFile: string;
+	jplFile: string;
+}
 
-	const commands: Record<string, Function> = {
+const commandPublishPlugin = async (args: CommandPublishPluginArgs) => {
+	const repoDir = args.pluginRepoDir;
+	const manifestFile = args.manifestFile;
+	const jplFile = args.jplFile;
+
+	if (!(await fs.pathExists(repoDir))) throw new Error(`No plugin repository at: ${repoDir}`);
+	if (!(await fs.pathExists(manifestFile))) throw new Error(`Manifest file does not exist: ${manifestFile}`);
+	if (!(await fs.pathExists(jplFile))) throw new Error(`JPL file does not exist: ${jplFile}`);
+
+	const manifest = await readJsonFile<PluginManifest>(manifestFile);
+	const originalPluginManifests = await readManifests(repoDir);
+	const manifestOverrides = await readManifestOverrides(repoDir);
+	const obsoleteManifests = getObsoleteManifests(manifestOverrides);
+
+	const existingManifests: PluginManifests = {
+		...originalPluginManifests,
+		...obsoleteManifests,
+	} as PluginManifests;
+
+	// Validate the manifest
+	validateUntrustedManifest(manifest, existingManifests, { source: 'repository' });
+
+	// Copy the manifest.json and plugin.jpl to plugins/<plugin_id>/
+	const destDir = path.resolve(repoDir, 'plugins', manifest.id);
+	await fs.mkdirp(destDir);
+	await fs.writeFile(path.resolve(destDir, 'manifest.json'), JSON.stringify(manifest, null, '\t'), 'utf8');
+	await fs.copy(jplFile, path.resolve(destDir, 'plugin.jpl'));
+
+	// Update manifests.json
+	let manifests: PluginManifests = {};
+	if (!obsoleteManifests[manifest.id]) {
+		manifests[manifest.id] = manifest;
+	}
+
+	manifests = {
+		...originalPluginManifests,
+		...manifests,
+	};
+
+	manifests = applyManifestOverrides(manifests, manifestOverrides);
+
+	await writeManifests(repoDir, manifests);
+
+	// Update README.md
+	await updateReadme(`${repoDir}/README.md`, manifests);
+
+	console.info(`Successfully published plugin ${manifest.id}@${manifest.version} to local registry!`);
+};
+
+interface CommandUpdateReleaseArgs {
+	pluginRepoDir: string;
+	dryRun?: boolean;
+}
+
+type CommandArgs = CommandBuildArgs | CommandPublishPluginArgs | CommandUpdateReleaseArgs;
+
+type CommandMap = {
+	build: (args: CommandBuildArgs)=> Promise<void>;
+	version: ()=> Promise<void>;
+	updateRelease: (args: CommandUpdateReleaseArgs)=> Promise<void>;
+	publishPlugin: (args: CommandPublishPluginArgs)=> Promise<void>;
+};
+
+async function main() {
+	const scriptName = 'plugin-repo-cli';
+
+	const commands: CommandMap = {
 		build: commandBuild,
 		version: commandVersion,
 		updateRelease: commandUpdateRelease,
+		publishPlugin: commandPublishPlugin,
 	};
 
-	let selectedCommand: string = '';
-	let selectedCommandArgs: string = '';
+	let selectedCommand = '';
+	let selectedCommandArgs: CommandArgs | null = null;
 
-	function setSelectedCommand(name: string, args: any) {
+	function setSelectedCommand(name: string, args: CommandArgs | null) {
 		selectedCommand = name;
 		selectedCommandArgs = args;
 	}
 
+	// eslint-disable-next-line no-unused-expressions -- Old code before rule was applied
 	require('yargs')
 		.scriptName(scriptName)
 		.usage('$0 <cmd> [args]')
 
-		.command('build <plugin-repo-dir> [dry-run]', 'Build the plugin repository', (yargs: any) => {
+		.command('build <plugin-repo-dir> [dry-run]', 'Build the plugin repository', (yargs: { positional: (name: string, opts: object)=> void }) => {
 			yargs.positional('plugin-repo-dir', {
 				type: 'string',
 				describe: 'Directory where the plugin repository is located',
 			});
-		}, (args: any) => setSelectedCommand('build', args))
+		}, (args: CommandBuildArgs) => setSelectedCommand('build', args))
 
-		.command('version', 'Gives version info', () => {}, (args: any) => setSelectedCommand('version', args))
+		.command('version', 'Gives version info', () => { }, () => setSelectedCommand('version', null))
 
-		.command('update-release <plugin-repo-dir>', 'Update GitHub release', () => {}, (args: any) => setSelectedCommand('updateRelease', args))
+		.command('update-release <plugin-repo-dir>', 'Update GitHub release', () => { }, (args: CommandUpdateReleaseArgs) => setSelectedCommand('updateRelease', args))
+
+		.command('publish-plugin <plugin-repo-dir> <manifest-file> <jpl-file>', 'Publish a plugin to the repository', (yargs: { positional: (name: string, opts: object)=> void }) => {
+			yargs.positional('plugin-repo-dir', {
+				type: 'string',
+				describe: 'Directory where the plugin repository is located',
+			});
+			yargs.positional('manifest-file', {
+				type: 'string',
+				describe: 'Path to the manifest.json file',
+			});
+			yargs.positional('jpl-file', {
+				type: 'string',
+				describe: 'Path to the plugin.jpl file',
+			});
+		}, (args: CommandPublishPluginArgs) => setSelectedCommand('publishPlugin', args))
 
 		.help()
 		.argv;
@@ -290,12 +401,13 @@ async function main() {
 		process.exit(1);
 	}
 
-	if (!commands[selectedCommand]) {
+	if (!commands[selectedCommand as keyof CommandMap]) {
 		console.error(`No such command: ${selectedCommand}`);
 		process.exit(1);
 	}
 
-	await commands[selectedCommand](selectedCommandArgs);
+	const commandName = selectedCommand as keyof CommandMap;
+	await (commands[commandName] as (args: CommandArgs | null)=> Promise<void>)(selectedCommandArgs);
 }
 
 main().catch((error) => {

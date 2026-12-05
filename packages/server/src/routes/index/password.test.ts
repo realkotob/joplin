@@ -1,9 +1,9 @@
-import { beforeAllDb, afterAllTests, beforeEachDb, createUserAndSession, models, expectHttpError } from '../../utils/testing/testUtils';
+import { beforeAllDb, afterAllTests, beforeEachDb, createUserAndSession, models, expectHttpError, koaAppContext } from '../../utils/testing/testUtils';
 import { execRequest } from '../../utils/testing/apiUtils';
-import uuidgen from '../../utils/uuidgen';
+import { uuidgen } from '@joplin/lib/uuid';
 import { ErrorNotFound } from '../../utils/errors';
 
-describe('index/password', function() {
+describe('index/password', () => {
 
 	beforeAll(async () => {
 		await beforeAllDb('index/password');
@@ -17,14 +17,17 @@ describe('index/password', function() {
 		await beforeEachDb();
 	});
 
-	test('should queue an email to reset password', async function() {
-		const { user, password } = await createUserAndSession(1);
+	test('should queue an email to reset password', async () => {
+		const { user, session, password } = await createUserAndSession(1);
+		const context = await koaAppContext({ sessionId: session.id });
+		const mfaCode = '';
 
 		// Create a few sessions, to verify that they are all deleted when the
 		// password is changed.
-		await models().session().authenticate(user.email, password);
-		await models().session().authenticate(user.email, password);
-		await models().session().authenticate(user.email, password);
+		const services = context.joplin.services;
+		await models().session().authenticate(user.email, password, services, mfaCode);
+		await models().session().authenticate(user.email, password, services, mfaCode);
+		await models().session().authenticate(user.email, password, services, mfaCode);
 		expect(await models().session().count()).toBe(4);
 
 		await models().email().deleteAll();
@@ -40,22 +43,23 @@ describe('index/password', function() {
 			password2: newPassword,
 		}, { query: { token: match[2] } });
 
-		const loggedInUser = await models().user().login(user.email, newPassword);
+		const loggedInUser = await models().user().login(user.email, newPassword, context.joplin.services);
 		expect(loggedInUser.id).toBe(user.id);
 
 		// Check that all sessions have been deleted
 		expect(await models().session().count()).toBe(0);
 	});
 
-	test('should not queue an email for non-existing emails', async function() {
+	test('should not queue an email for non-existing emails', async () => {
 		await createUserAndSession(1);
 		await models().email().deleteAll();
 		await execRequest('', 'POST', 'password/forgot', { email: 'justtryingtohackdontmindme@example.com' });
 		expect((await models().email().all()).length).toBe(0);
 	});
 
-	test('should not reset the password if the token is invalid', async function() {
-		const { user } = await createUserAndSession(1);
+	test('should not reset the password if the token is invalid', async () => {
+		const { user, session } = await createUserAndSession(1);
+		const context = await koaAppContext({ sessionId: session.id });
 		await models().email().deleteAll();
 
 		const newPassword = uuidgen();
@@ -67,7 +71,7 @@ describe('index/password', function() {
 			}, { query: { token: 'stilltryingtohack' } });
 		}, ErrorNotFound.httpCode);
 
-		const loggedInUser = await models().user().login(user.email, newPassword);
+		const loggedInUser = await models().user().login(user.email, newPassword, context.joplin.services);
 		expect(loggedInUser).toBeFalsy();
 	});
 

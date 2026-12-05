@@ -1,14 +1,17 @@
 import { RuleOptions } from '../../MdToHtml';
 import htmlUtils from '../../htmlUtils';
+import type * as MarkdownIt from 'markdown-it';
+import type Token = require('markdown-it/lib/token');
+import type StateCore = require('markdown-it/lib/rules_core/state_core');
 
 const md5 = require('md5');
 
 export default {
-	plugin: function(markdownIt: any, ruleOptions: RuleOptions) {
-		markdownIt.core.ruler.push('sanitize_html', (state: any) => {
+	plugin: function(markdownIt: MarkdownIt, ruleOptions: RuleOptions) {
+		markdownIt.core.ruler.push('sanitize_html', (state: StateCore) => {
 			const tokens = state.tokens;
 
-			const walkHtmlTokens = (tokens: any[]) => {
+			const walkHtmlTokens = (tokens: Token[]) => {
 				if (!tokens || !tokens.length) return;
 
 				for (const token of tokens) {
@@ -34,7 +37,13 @@ export default {
 					// So the sanitizeHtml function must handle this kind of non-valid HTML.
 
 					if (!sanitizedContent) {
-						sanitizedContent = htmlUtils.sanitizeHtml(token.content, { addNoMdConvClass: true });
+						sanitizedContent = htmlUtils.sanitizeHtml(
+							token.content,
+							{
+								addNoMdConvClass: true,
+								allowedFilePrefixes: ruleOptions.allowedFilePrefixes,
+							},
+						);
 					}
 
 					token.content = sanitizedContent;

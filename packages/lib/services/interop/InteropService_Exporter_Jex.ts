@@ -2,8 +2,7 @@ import { _ } from '../../locale';
 import InteropService_Exporter_Base from './InteropService_Exporter_Base';
 import InteropService_Exporter_Raw from './InteropService_Exporter_Raw';
 import shim from '../../shim';
-
-const fs = require('fs-extra');
+import { BaseItemEntity, ResourceEntity } from '../database/types';
 
 export default class InteropService_Exporter_Jex extends InteropService_Exporter_Base {
 
@@ -20,17 +19,19 @@ export default class InteropService_Exporter_Jex extends InteropService_Exporter
 		await this.rawExporter_.init(this.tempDir_);
 	}
 
-	public async processItem(itemType: number, item: any) {
+	public async processItem(itemType: number, item: BaseItemEntity) {
 		return this.rawExporter_.processItem(itemType, item);
 	}
 
-	public async processResource(resource: any, filePath: string) {
+	public async processResource(resource: ResourceEntity, filePath: string) {
 		return this.rawExporter_.processResource(resource, filePath);
 	}
 
 	public async close() {
+		await this.rawExporter_.close();
+
 		const stats = await shim.fsDriver().readDirStats(this.tempDir_, { recursive: true });
-		const filePaths = stats.filter((a: any) => !a.isDirectory()).map((a: any) => a.path);
+		const filePaths = stats.filter(a => !a.isDirectory()).map(a => a.path);
 
 		if (!filePaths.length) throw new Error(_('There is no data to export.'));
 
@@ -41,6 +42,6 @@ export default class InteropService_Exporter_Jex extends InteropService_Exporter
 			cwd: this.tempDir_,
 		}, filePaths);
 
-		await fs.remove(this.tempDir_);
+		await shim.fsDriver().remove(this.tempDir_);
 	}
 }

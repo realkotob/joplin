@@ -1,333 +1,526 @@
 import Setting from '@joplin/lib/models/Setting';
-import shim from '@joplin/lib/shim';
 import { themeStyle } from '@joplin/lib/theme';
-const React = require('react');
-const { forwardRef, useImperativeHandle, useEffect, useState, useCallback, useRef } = require('react');
-const { WebView } = require('react-native-webview');
-const { editorFont } = require('../global-style');
+import EditLinkDialog from './EditLinkDialog';
+import { defaultSearchState, SearchPanel } from './SearchPanel';
+import { WebViewControl } from '../ExtendedWebView/types';
 
-export interface ChangeEvent {
-	value: string;
-}
+import * as React from 'react';
+import { Ref, RefObject, useEffect, useImperativeHandle } from 'react';
+import { useMemo, useState, useCallback, useRef } from 'react';
+import { LayoutChangeEvent, Platform, View, ViewStyle } from 'react-native';
+import { editorFont } from '../global-style';
 
-export interface UndoRedoDepthChangeEvent {
-	undoDepth: number;
-	redoDepth: number;
-}
+import { EditorControl as EditorBodyControl, ContentScriptData } from '@joplin/editor/types';
+import { EditorControl, EditorSettings, EditorType } from './types';
+import { _ } from '@joplin/lib/locale';
+import { ChangeEvent, EditorEvent, EditorEventType, EditorScrolledEvent, SelectionRangeChangeEvent, UndoRedoDepthChangeEvent } from '@joplin/editor/events';
+import { EditorCommandType, EditorKeymap, EditorLanguageType, SearchState } from '@joplin/editor/types';
+import SelectionFormatting, { defaultSelectionFormatting } from '@joplin/editor/SelectionFormatting';
+import { PluginStates } from '@joplin/lib/services/plugins/reducer';
+import useEditorCommandHandler from './hooks/useEditorCommandHandler';
+import EditorToolbar from '../EditorToolbar/EditorToolbar';
+import { SelectionRange } from '../../contentScripts/markdownEditorBundle/types';
+import MarkdownEditor from './MarkdownEditor';
+import RichTextEditor from './RichTextEditor';
+import { ResourceInfos } from '@joplin/renderer/types';
+import CommandService from '@joplin/lib/services/CommandService';
+import Resource from '@joplin/lib/models/Resource';
+import { join } from 'path';
+import uuid from '@joplin/lib/uuid';
+import shim from '@joplin/lib/shim';
+import { dirname } from '@joplin/utils/path';
+import { toFileExtension } from '@joplin/lib/mime-utils';
+import { MarkupLanguage } from '@joplin/renderer';
+import WarningBanner from './WarningBanner';
+import useIsScreenReaderEnabled from '../../utils/hooks/useIsScreenReaderEnabled';
+import Logger from '@joplin/utils/Logger';
+import { AppState } from '../../utils/types';
+import { connect } from 'react-redux';
+import { Second } from '@joplin/utils/time';
+import useDebounced from '../../utils/hooks/useDebounced';
 
-type ChangeEventHandler = (event: ChangeEvent)=> void;
-type UndoRedoDepthChangeHandler = (event: UndoRedoDepthChangeEvent)=> void;
+const logger = Logger.create('NoteEditor');
+
+type OnChange = (event: ChangeEvent)=> void;
+type OnSearchVisibleChange = (visible: boolean)=> void;
+type OnScroll = (event: EditorScrolledEvent)=> void;
+type OnUndoRedoDepthChange = (event: UndoRedoDepthChangeEvent)=> void;
+type OnSelectionChange = (event: SelectionRangeChangeEvent)=> void;
+type OnAttach = (filePath?: string)=> Promise<void>;
 
 interface Props {
+	ref: Ref<EditorControl>;
 	themeId: number;
 	initialText: string;
-	style: any;
-	onChange: ChangeEventHandler;
-	onUndoRedoDepthChange: UndoRedoDepthChangeHandler;
+	initialScroll: number;
+	mode: EditorType;
+	markupLanguage: MarkupLanguage;
+	noteId: string;
+	noteHash: string;
+	globalSearch: string;
+	initialSelection?: SelectionRange;
+	style: ViewStyle;
+	toolbarEnabled: boolean;
+	readOnly: boolean;
+	plugins: PluginStates;
+	noteResources: ResourceInfos;
+	editorImageRendering: boolean;
+	editorTableEditing: boolean;
+	editorInlineRendering: boolean;
+
+	onScroll: OnScroll;
+	onChange: OnChange;
+	onSearchVisibleChange: OnSearchVisibleChange;
+	onSelectionChange: OnSelectionChange;
+	onUndoRedoDepthChange: OnUndoRedoDepthChange;
+	onAttach: OnAttach;
+	refreshKey?: number;
+	onLoadEnd?: ()=> void;
 }
 
 function fontFamilyFromSettings() {
-	const f = editorFont(Setting.value('style.editor.fontFamily'));
-	return [f, 'sans-serif'].join(', ');
-}
-
-// function useCss(themeId:number):string {
-// 	const [css, setCss] = useState('');
-
-// 	// useEffect(() => {
-// 	// 	const theme = themeStyle(themeId);
-
-// 	// 	// Selection in dark mode is hard to see so make it brighter.
-// 	// 	// https://discourse.joplinapp.org/t/dragging-in-dark-theme/12433/4?u=laurent
-// 	// 	const selectionColorCss = theme.appearance === ThemeAppearance.Dark ?
-// 	// 		`.CodeMirror-selected {
-// 	// 			background: #6b6b6b !important;
-// 	// 		}` : '';
-// 	// 	const monospaceFonts = [];
-// 	// 	// if (Setting.value('style.editor.monospaceFontFamily')) monospaceFonts.push(`"${Setting.value('style.editor.monospaceFontFamily')}"`);
-// 	// 	monospaceFonts.push('monospace');
-
-// 	// 	const fontSize = 15;
-// 	// 	const fontFamily = fontFamilyFromSettings();
-
-// 	// 	// BUG: caret-color seems to be ignored for some reason
-// 	// 	const caretColor = theme.appearance === ThemeAppearance.Dark ? "white" : 'black';
-
-// 	// 	setCss(`
-// 	// 		/* These must be important to prevent the codemirror defaults from taking over*/
-// 	// 		.CodeMirror {
-// 	// 			font-family: ${fontFamily};
-// 	// 			font-size: ${fontSize}px;
-// 	// 			height: 100% !important;
-// 	// 			width: 100% !important;
-// 	// 			color: ${theme.color};
-// 	// 			background-color: ${theme.backgroundColor};
-// 	// 			position: absolute !important;
-// 	// 			-webkit-box-shadow: none !important; // Some themes add a box shadow for some reason
-// 	// 		}
-
-// 	// 		.CodeMirror-lines {
-// 	// 			/* This is used to enable the scroll-past end behaviour. The same height should */
-// 	// 			/* be applied to the viewer. */
-// 	// 			padding-bottom: 400px !important;
-// 	// 		}
-
-// 	// 		/* Left padding is applied at the editor component level, so we should remove it from the lines */
-// 	// 		.CodeMirror pre.CodeMirror-line,
-// 	// 		.CodeMirror pre.CodeMirror-line-like {
-// 	// 			padding-left: 0;
-// 	// 		}
-
-// 	// 		.CodeMirror-sizer {
-// 	// 			/* Add a fixed right padding to account for the appearance (and disappearance) */
-// 	// 			/* of the sidebar */
-// 	// 			padding-right: 10px !important;
-// 	// 		}
-
-// 	// 		/* This enforces monospace for certain elements (code, tables, etc.) */
-// 	// 		.cm-jn-monospace {
-// 	// 			font-family: ${monospaceFonts.join(', ')} !important;
-// 	// 		}
-
-// 	// 		.cm-header-1 {
-// 	// 			font-size: 1.5em;
-// 	// 		}
-
-// 	// 		.cm-header-2 {
-// 	// 			font-size: 1.3em;
-// 	// 		}
-
-// 	// 		.cm-header-3 {
-// 	// 			font-size: 1.1em;
-// 	// 		}
-
-// 	// 		.cm-header-4, .cm-header-5, .cm-header-6 {
-// 	// 			font-size: 1em;
-// 	// 		}
-
-// 	// 		.cm-header-1, .cm-header-2, .cm-header-3, .cm-header-4, .cm-header-5, .cm-header-6 {
-// 	// 			line-height: 1.5em;
-// 	// 		}
-
-// 	// 		.cm-search-marker {
-// 	// 			background: ${theme.searchMarkerBackgroundColor};
-// 	// 			color: ${theme.searchMarkerColor} !important;
-// 	// 		}
-
-// 	// 		.cm-search-marker-selected {
-// 	// 			background: ${theme.selectedColor2};
-// 	// 			color: ${theme.color2} !important;
-// 	// 		}
-
-// 	// 		.cm-search-marker-scrollbar {
-// 	// 			background: ${theme.searchMarkerBackgroundColor};
-// 	// 			-moz-box-sizing: border-box;
-// 	// 			box-sizing: border-box;
-// 	// 			opacity: .5;
-// 	// 		}
-
-// 	// 		/* We need to use important to override theme specific values */
-// 	// 		.cm-error {
-// 	// 			color: inherit !important;
-// 	// 			background-color: inherit !important;
-// 	// 			border-bottom: 1px dotted #dc322f;
-// 	// 		}
-
-// 	// 		/* The default dark theme colors don't have enough contrast with the background */
-// 	// 		.cm-s-nord span.cm-comment {
-// 	// 			color: #9aa4b6 !important;
-// 	// 		}
-
-// 	// 		.cm-s-dracula span.cm-comment {
-// 	// 			color: #a1abc9 !important;
-// 	// 		}
-
-// 	// 		.cm-s-monokai span.cm-comment {
-// 	// 			color: #908b74 !important;
-// 	// 		}
-
-// 	// 		.cm-s-material-darker span.cm-comment {
-// 	// 			color: #878787 !important;
-// 	// 		}
-
-// 	// 		.cm-s-solarized.cm-s-dark span.cm-comment {
-// 	// 			color: #8ba1a7 !important;
-// 	// 		}
-
-// 	// 		/* MOBILE SPECIFIC */
-
-// 	// 		.CodeMirror .cm-scroller,
-// 	// 		.CodeMirror .cm-line {
-// 	// 			font-family: ${fontFamily};
-// 	// 			caret-color: ${caretColor};
-// 	// 		}
-
-// 	// 		${selectionColorCss}
-// 	// 	`);
-// 	// }, [themeId]);
-
-// 	return css;
-// }
-
-function useHtml(css: string): string {
-	const [html, setHtml] = useState('');
-
-	useEffect(() => {
-		setHtml(
-			`
-				<!DOCTYPE html>
-				<html>
-					<head>
-						<meta charset="UTF-8">
-						<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
-						<style>
-							.cm-editor {
-								height: 100%;
-							}
-
-							${css}
-						</style>
-					</head>
-					<body style="margin:0; height:100vh; width:100vh; width:100vw; min-width:100vw; box-sizing: border-box; padding: 10px;">
-						<div class="CodeMirror" style="height:100%;" autocapitalize="on"></div>
-					</body>
-				</html>
-			`
-		);
-	}, [css]);
-
-	return html;
+	const font = editorFont(Setting.value('style.editor.fontFamily') as number);
+	return font ? `${font}, sans-serif` : 'sans-serif';
 }
 
 function editorTheme(themeId: number) {
+	const fontSizeInPx = Setting.value('style.editor.fontSize');
+
+	// Convert from `px` to `em`. To support font size scaling based on
+	// system accessibility settings, we need to provide font sizes in `em`.
+	// 16px is about 1em with the default root font size.
+	const estimatedFontSizeInEm = fontSizeInPx / 16;
+
 	return {
+		themeId,
 		...themeStyle(themeId),
-		fontSize: 15,
+
+		// To allow accessibility font scaling, we also need to set the
+		// fontSize to a value in `em`s (relative scaling relative to
+		// parent font size).
+		fontSizeUnits: 'em',
+		fontSize: estimatedFontSizeInEm,
 		fontFamily: fontFamilyFromSettings(),
+
+		// Avoid adding extra padding on iOS:
+		// When the keyboard is open, iOS adds its own padding to the bottom of the note editor.
+		paddingBottom: Platform.OS === 'ios' ? 0 : 150,
 	};
 }
 
-function NoteEditor(props: Props, ref: any) {
-	const [source, setSource] = useState(undefined);
-	const webviewRef = useRef(null);
+const noteEditorSearchChangeSource = 'joplin.noteEditor.setSearchState';
 
-	const injectedJavaScript = `
-		function postMessage(name, data) {
-			window.ReactNativeWebView.postMessage(JSON.stringify({
-				data,
-				name,	
-			}));
-		}
+type OnSetVisibleCallback = (visible: boolean)=> void;
+type OnSearchStateChangeCallback = (state: SearchState)=> void;
+const useEditorControl = (
+	editorRef: RefObject<EditorBodyControl>,
+	webviewRef: RefObject<WebViewControl>,
+	setLinkDialogVisible: OnSetVisibleCallback,
+	setSearchState: OnSearchStateChangeCallback,
+): EditorControl => {
+	return useMemo(() => {
+		const execEditorCommand = (command: EditorCommandType) => {
+			void editorRef.current.execCommand(command);
+		};
 
-		function logMessage(...msg) {
-			postMessage('onLog', { value: msg });
-		}
+		const setSearchStateCallback = (state: SearchState) => {
+			editorRef.current.setSearchState(state, noteEditorSearchChangeSource);
+			setSearchState(state);
+		};
 
-		// This variable is not used within this script
-		// but is called using "injectJavaScript" from
-		// the wrapper component.
-		let cm = null;
-
-		try {
-			${shim.injectedJs('codeMirrorBundle')};
-
-			const parentElement = document.getElementsByClassName('CodeMirror')[0];
-			const theme = ${JSON.stringify(editorTheme(props.themeId))};
-			const initialText = ${JSON.stringify(props.initialText)};
-
-			cm = codeMirrorBundle.initCodeMirror(parentElement, initialText, theme);
-		} catch (e) {
-			window.ReactNativeWebView.postMessage("error:" + e.message + ": " + JSON.stringify(e))
-		} finally {
-			true;
-		}
-	`;
-
-	// const css = useCss(props.themeId);
-	const html = useHtml('');
-
-	useImperativeHandle(ref, () => {
-		return {
-			undo: function() {
-				webviewRef.current.injectJavaScript('cm.undo(); true;');
+		const control: EditorControl = {
+			supportsCommand(command: EditorCommandType) {
+				return editorRef.current.supportsCommand(command);
 			},
-			redo: function() {
-				webviewRef.current.injectJavaScript('cm.redo(); true;');
+			execCommand(command, ...args: unknown[]) {
+				logger.debug('execCommand', command);
+				return editorRef.current.execCommand(command, ...args);
+			},
+
+			focus() {
+				void editorRef.current.execCommand(EditorCommandType.Focus);
+			},
+
+			undo() {
+				editorRef.current.undo();
+			},
+			redo() {
+				editorRef.current.redo();
+			},
+			select(anchor: number, head: number) {
+				editorRef.current.select(anchor, head);
+			},
+			setScrollPercent(fraction: number) {
+				editorRef.current.setScrollPercent(fraction);
+			},
+			insertText(text: string) {
+				editorRef.current.insertText(text);
+			},
+			updateBody(newBody: string) {
+				editorRef.current.updateBody(newBody);
+			},
+			updateSettings(newSettings: EditorSettings) {
+				editorRef.current.updateSettings(newSettings);
+			},
+
+			toggleBolded() {
+				execEditorCommand(EditorCommandType.ToggleBolded);
+			},
+			toggleItalicized() {
+				execEditorCommand(EditorCommandType.ToggleItalicized);
+			},
+			toggleOrderedList() {
+				execEditorCommand(EditorCommandType.ToggleNumberedList);
+			},
+			toggleUnorderedList() {
+				execEditorCommand(EditorCommandType.ToggleBulletedList);
+			},
+			toggleTaskList() {
+				execEditorCommand(EditorCommandType.ToggleCheckList);
+			},
+			toggleCode() {
+				execEditorCommand(EditorCommandType.ToggleCode);
+			},
+			toggleMath() {
+				execEditorCommand(EditorCommandType.ToggleMath);
+			},
+			toggleHeaderLevel(level: number) {
+				const levelToCommand = [
+					EditorCommandType.ToggleHeading1,
+					EditorCommandType.ToggleHeading2,
+					EditorCommandType.ToggleHeading3,
+					EditorCommandType.ToggleHeading4,
+					EditorCommandType.ToggleHeading5,
+				];
+
+				const index = level - 1;
+
+				if (index < 0 || index >= levelToCommand.length) {
+					throw new Error(`Unsupported header level ${level}`);
+				}
+
+				execEditorCommand(levelToCommand[index]);
+			},
+			increaseIndent() {
+				execEditorCommand(EditorCommandType.IndentMore);
+			},
+			decreaseIndent() {
+				execEditorCommand(EditorCommandType.IndentLess);
+			},
+			updateLink(label: string, url: string) {
+				editorRef.current.updateLink(label, url);
+			},
+			scrollSelectionIntoView() {
+				execEditorCommand(EditorCommandType.ScrollSelectionIntoView);
+			},
+			showLinkDialog() {
+				setLinkDialogVisible(true);
+			},
+			hideLinkDialog() {
+				setLinkDialogVisible(false);
+			},
+			hideKeyboard() {
+				webviewRef.current.injectJS('document.activeElement?.blur();');
+			},
+
+			setContentScripts: async (plugins: ContentScriptData[]) => {
+				return editorRef.current.setContentScripts(plugins);
+			},
+
+			setSearchState: setSearchStateCallback,
+
+			searchControl: {
+				findNext() {
+					execEditorCommand(EditorCommandType.FindNext);
+				},
+				findPrevious() {
+					execEditorCommand(EditorCommandType.FindPrevious);
+				},
+				replaceNext() {
+					execEditorCommand(EditorCommandType.ReplaceNext);
+				},
+				replaceAll() {
+					execEditorCommand(EditorCommandType.ReplaceAll);
+				},
+
+				showSearch() {
+					execEditorCommand(EditorCommandType.ShowSearch);
+				},
+				hideSearch() {
+					execEditorCommand(EditorCommandType.HideSearch);
+				},
+
+				setSearchState: setSearchStateCallback,
+			},
+
+			onResourceChanged: (id: string) => {
+				editorRef.current.onResourceChanged(id);
+			},
+
+			remove: () => {
+				editorRef.current.remove();
 			},
 		};
-	});
+
+		return control;
+	}, [webviewRef, editorRef, setLinkDialogVisible, setSearchState]);
+};
+
+const useEditorSettings = (props: Props) => {
+	const screenReaderEnabled = useIsScreenReaderEnabled();
+	// Guess whether highlighting the active line can be enabled without triggering
+	// https://github.com/codemirror/dev/issues/1559.
+	const canHighlight = Platform.OS !== 'ios' || !screenReaderEnabled;
+	const highlightActiveLine = canHighlight && Setting.value('editor.highlightActiveLine');
+
+	// Also disable inline rendering. As of January 2026, inline rendering
+	// seems to cause screen readers to behave strangely (e.g. sometimes not announce full
+	// line content, reading "image" when not in an image, etc.)
+	// However, `screenReaderEnabled` is always `true` on web (likely due to the lack of an API
+	// to reliably detect whether the user is using a screen reader), so also allow inline rendering
+	// to be enabled on web:
+	const inlineRenderingEnabled = props.editorInlineRendering && (!screenReaderEnabled || Platform.OS === 'web');
+
+	const editorSettings: EditorSettings = useMemo(() => ({
+		themeData: editorTheme(props.themeId),
+		markdownMarkEnabled: Setting.value('markdown.plugin.mark'),
+		markdownInsertEnabled: Setting.value('markdown.plugin.insert'),
+		katexEnabled: Setting.value('markdown.plugin.katex'),
+		spellcheckEnabled: Setting.value('editor.mobile.spellcheckEnabled'),
+		inlineRenderingEnabled,
+		plainTextEnabled: false,
+		tableEditingEnabled: props.editorTableEditing,
+		imageRenderingEnabled: props.editorImageRendering,
+		language: props.markupLanguage === MarkupLanguage.Html ? EditorLanguageType.Html : EditorLanguageType.Markdown,
+		useExternalSearch: true,
+		readOnly: props.readOnly,
+		highlightActiveLine,
+
+		keymap: EditorKeymap.Default,
+		preferMacShortcuts: shim.mobilePlatform() === 'ios',
+
+		automatchBraces: false,
+		ignoreModifiers: false,
+		autocompleteMarkup: Setting.value('editor.autocompleteMarkup'),
+
+		// For now, mobile CodeMirror uses its built-in focus toggle shortcut.
+		tabMovesFocus: false,
+		indentWithTabs: true,
+
+		editorLabel: _('Markdown editor'),
+	}), [props.themeId, props.readOnly, props.markupLanguage, highlightActiveLine, inlineRenderingEnabled, props.editorImageRendering, props.editorTableEditing]);
+
+	return editorSettings;
+};
+
+const useHasSpaceForToolbar = () => {
+	const [hasSpaceForToolbar, setHasSpaceForToolbar] = useState(true);
+
+	const onContainerLayout = useCallback((event: LayoutChangeEvent) => {
+		const containerHeight = event.nativeEvent.layout.height;
+
+		setHasSpaceForToolbar(containerHeight >= 140);
+	}, []);
+
+	const debouncedHasSpaceForToolbar = useDebounced(hasSpaceForToolbar, Second / 4);
+	return { hasSpaceForToolbar: debouncedHasSpaceForToolbar, onContainerLayout };
+};
+
+function NoteEditor(props: Props) {
+	const webviewRef = useRef<WebViewControl>(null);
+
+	const editorSettings = useEditorSettings(props);
+
+	const [selectionState, setSelectionState] = useState<SelectionFormatting>(defaultSelectionFormatting);
+	const [linkDialogVisible, setLinkDialogVisible] = useState(false);
+	const [searchState, setSearchState] = useState(defaultSearchState);
+
+	const editorControlRef = useRef<EditorControl|null>(null);
+	const lastSearchVisibleRef = useRef<boolean|undefined>(undefined);
+	const onEditorEvent = (event: EditorEvent) => {
+		let exhaustivenessCheck: never;
+		switch (event.kind) {
+		case EditorEventType.Change:
+			props.onChange(event);
+			break;
+		case EditorEventType.UndoRedoDepthChange:
+			props.onUndoRedoDepthChange(event);
+			break;
+		case EditorEventType.SelectionRangeChange:
+			props.onSelectionChange(event);
+			break;
+		case EditorEventType.SelectionFormattingChange:
+			setSelectionState(event.formatting);
+			break;
+		case EditorEventType.EditLink:
+			editorControl.showLinkDialog();
+			break;
+		case EditorEventType.FollowLink:
+			void CommandService.instance().execute('openItem', event.link);
+			break;
+		case EditorEventType.UpdateSearchDialog: {
+			const hasExternalChange = (
+				event.changeSources.length !== 1
+				|| event.changeSources[0] !== noteEditorSearchChangeSource
+			);
+
+			// If the change to the search was done by this editor, it was already applied to the
+			// search state. Skipping the update in this case also helps avoid overwriting the
+			// search state with an older value.
+			const showSearch = event.searchState.dialogVisible ?? lastSearchVisibleRef.current;
+			if (hasExternalChange) {
+				setSearchState(event.searchState);
+
+				if (showSearch) {
+					editorControl.searchControl.showSearch();
+				} else {
+					editorControl.searchControl.hideSearch();
+				}
+			}
+
+			if (showSearch !== lastSearchVisibleRef.current) {
+				props.onSearchVisibleChange(showSearch);
+				lastSearchVisibleRef.current = showSearch;
+			}
+			break;
+		}
+		case EditorEventType.Remove:
+			// Not handled
+			break;
+		case EditorEventType.Scroll:
+			props.onScroll(event);
+			break;
+		default:
+			exhaustivenessCheck = event;
+			return exhaustivenessCheck;
+		}
+		return;
+	};
+
+	const editorRef = useRef<EditorBodyControl|null>(null);
+	const editorControl = useEditorControl(
+		editorRef, webviewRef, setLinkDialogVisible, setSearchState,
+	);
+	editorControlRef.current = editorControl;
+
 
 	useEffect(() => {
-		let cancelled = false;
-		async function createHtmlFile() {
-			const tempFile = `${Setting.value('resourceDir')}/NoteEditor.html`;
-			await shim.fsDriver().writeFile(tempFile, html, 'utf8');
-			if (cancelled) return;
+		editorControl.updateSettings(editorSettings);
+	}, [editorSettings, editorControl]);
 
-			setSource({
-				uri: `file://${tempFile}?r=${Math.round(Math.random() * 100000000)}`,
-				baseUrl: `file://${Setting.value('resourceDir')}/`,
-			});
-		}
-
-		void createHtmlFile();
-
-		return () => {
-			cancelled = true;
+	const lastNoteResources = useRef<ResourceInfos>(props.noteResources);
+	useEffect(() => {
+		const isDownloaded = (resourceInfos: ResourceInfos, resourceId: string) => {
+			return resourceInfos[resourceId]?.localState?.fetch_status === Resource.FETCH_STATUS_DONE;
 		};
-	}, [html]);
-
-	const onMessage = useCallback((event: any) => {
-		const data = event.nativeEvent.data;
-
-		if (data.indexOf('error:') === 0) {
-			console.error('CodeMirror:', data);
-			return;
-		}
-
-		const msg = JSON.parse(data);
-
-		const handlers: Record<string, Function> = {
-			onLog: (event: any) => {
-				console.info('CodeMirror:', ...event.value);
-			},
-
-			onChange: (event: ChangeEvent) => {
-				props.onChange(event);
-			},
-
-			onUndoRedoDepthChange: (event: UndoRedoDepthChangeEvent) => {
-				console.info('onUndoRedoDepthChange', event);
-				props.onUndoRedoDepthChange(event);
-			},
+		const isEncrypted = (resourceInfos: ResourceInfos, resourceId: string) => {
+			return resourceInfos[resourceId]?.item?.encryption_blob_encrypted === 1;
 		};
+		for (const key in props.noteResources) {
+			const wasDownloaded = isDownloaded(lastNoteResources.current, key);
+			const hasDownloaded = !wasDownloaded && isDownloaded(props.noteResources, key);
 
-		if (handlers[msg.name]) {
-			handlers[msg.name](msg.data);
-		} else {
-			console.info('Unsupported CodeMirror message:', msg);
+			const wasEncrypted = isEncrypted(lastNoteResources.current, key);
+			const hasDecrypted = wasEncrypted && !isEncrypted(props.noteResources, key);
+
+			if (hasDownloaded || hasDecrypted) {
+				editorControl.onResourceChanged(key);
+			}
 		}
-	}, [props.onChange]);
+	}, [props.noteResources, editorControl]);
 
-	const onError = useCallback(() => {
-		console.error('NoteEditor: webview error');
+	useEditorCommandHandler(editorControl);
+
+	useImperativeHandle(props.ref, () => {
+		return editorControl;
 	});
 
-	// - `setSupportMultipleWindows` must be `true` for security reasons:
-	//   https://github.com/react-native-webview/react-native-webview/releases/tag/v11.0.0
-	return <WebView
-		style={props.style}
-		ref={webviewRef}
-		useWebKit={true}
-		source={source}
-		setSupportMultipleWindows={true}
-		allowingReadAccessToURL={`file://${Setting.value('resourceDir')}`}
-		originWhitelist={['file://*', './*', 'http://*', 'https://*']}
-		allowFileAccess={true}
-		injectedJavaScript={injectedJavaScript}
-		onMessage={onMessage}
-		onError={onError}
-	/>;
+
+	const onAttach = useCallback(async (type: string, base64: string) => {
+		const tempFilePath = join(Setting.value('tempDir'), `paste.${uuid.createNano()}.${toFileExtension(type)}`);
+		await shim.fsDriver().mkdir(dirname(tempFilePath));
+		try {
+			await shim.fsDriver().writeFile(tempFilePath, base64, 'base64');
+			await props.onAttach(tempFilePath);
+		} finally {
+			await shim.fsDriver().remove(tempFilePath);
+		}
+	}, [props.onAttach]);
+
+	const toolbarEditorState = useMemo(() => ({
+		selectionState,
+		searchVisible: searchState.dialogVisible,
+	}), [selectionState, searchState.dialogVisible]);
+
+
+	const { hasSpaceForToolbar, onContainerLayout } = useHasSpaceForToolbar();
+	const toolbarEnabled = props.toolbarEnabled && hasSpaceForToolbar;
+	const toolbar = <EditorToolbar editorState={toolbarEditorState} />;
+
+	const EditorComponent = props.mode === EditorType.Markdown ? MarkdownEditor : RichTextEditor;
+
+	return (
+		<View
+			testID='note-editor-root'
+			onLayout={onContainerLayout}
+			style={{
+				...props.style,
+				flexDirection: 'column',
+			}}
+		>
+			<EditLinkDialog
+				visible={linkDialogVisible}
+				themeId={props.themeId}
+				editorControl={editorControl}
+				selectionState={selectionState}
+			/>
+			<View style={{
+				flexGrow: 1,
+				flexShrink: 0,
+				minHeight: '30%',
+			}}>
+				<EditorComponent
+					key={props.refreshKey}
+					editorRef={editorRef}
+					webviewRef={webviewRef}
+					themeId={props.themeId}
+					noteId={props.noteId}
+					noteHash={props.noteHash}
+					initialText={props.initialText}
+					initialSelection={props.initialSelection}
+					initialScroll={props.initialScroll}
+					editorSettings={editorSettings}
+					globalSearch={props.globalSearch}
+					onEditorEvent={onEditorEvent}
+					noteResources={props.noteResources}
+					plugins={props.plugins}
+					onAttach={onAttach}
+					onLoadEnd={props.onLoadEnd}
+				/>
+			</View>
+
+			<WarningBanner
+				editorType={props.mode}
+				markupLanguage={props.markupLanguage}
+				inEditorRendering={editorSettings.inlineRenderingEnabled}
+			/>
+
+			<SearchPanel
+				editorSettings={editorSettings}
+				searchControl={editorControl.searchControl}
+				searchState={searchState}
+			/>
+
+			{toolbarEnabled ? toolbar : null}
+		</View>
+	);
 }
 
-export default forwardRef(NoteEditor);
+export default connect((state: AppState) => {
+	return {
+		themeId: state.settings.theme,
+		editorInlineRendering: state.settings['editor.inlineRendering'],
+		editorTableEditing: state.settings['editor.tableEditing'],
+		editorImageRendering: state.settings['editor.imageRendering'],
+	};
+}, null, null, { forwardRef: true })(NoteEditor);

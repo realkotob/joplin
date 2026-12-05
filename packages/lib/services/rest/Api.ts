@@ -10,8 +10,10 @@ import route_search from './routes/search';
 import route_ping from './routes/ping';
 import route_auth from './routes/auth';
 import route_events from './routes/events';
+import route_revisions from './routes/revisions';
+import route_mcp from './routes/mcp';
 
-const { ltrimSlashes } = require('../../path-utils');
+import { ltrimSlashes } from '../../path-utils';
 const md5 = require('md5');
 
 export enum RequestMethod {
@@ -47,18 +49,26 @@ interface RequestQuery {
 
 	// Event cursor
 	cursor?: string;
+
+	// For note deletion
+	permanent?: string;
+	include_deleted?: string;
+	include_conflicts?: string;
 }
 
 export interface Request {
 	method: RequestMethod;
 	path: string;
 	query: RequestQuery;
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Body is parsed lazily via bodyJson(); raw value is whatever the request supplied (string, Buffer, parsed object)
 	body: any;
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Cached parsed body shape varies per route (NoteEntity, FolderEntity, etc.)
 	bodyJson_: any;
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- See bodyJson_
 	bodyJson: any;
 	files: RequestFile[];
-	params: any[];
-	action?: any;
+	params: string[];
+	action?: string;
 }
 
 export enum AuthTokenStatus {
@@ -73,11 +83,12 @@ interface AuthToken {
 }
 
 export interface RequestContext {
-	dispatch: Function;
+	dispatch: (action: { type: string; [key: string]: unknown })=> void;
 	authToken: AuthToken;
 	token: string;
 }
 
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Each route returns a route-specific shape (NoteEntity, FolderEntity[], etc.)
 type RouteFunction = (request: Request, id: string, link: string, context: RequestContext)=> Promise<any | void>;
 
 interface ResourceNameToRoute {
@@ -86,14 +97,16 @@ interface ResourceNameToRoute {
 
 export default class Api {
 
-	private token_: string | Function;
+	private token_: string | (()=> string);
 	private authToken_: AuthToken = null;
-	private knownNounces_: any = {};
+	private knownNounces_: Record<string, string> = {};
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- actionApi is the handler bag set up by ClipperServer.initialize for desktop's command service; its shape varies per consumer
 	private actionApi_: any;
 	private resourceNameToRoute_: ResourceNameToRoute = {};
-	private dispatch_: Function;
+	private dispatch_: (action: { type: string; [key: string]: unknown })=> void;
 
-	public constructor(token: string | Function = null, dispatch: Function = null, actionApi: any = null) {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- See actionApi_ above
+	public constructor(token: string | (()=> string) = null, dispatch: (action: { type: string; [key: string]: unknown })=> void = null, actionApi: any = null) {
 		this.token_ = token;
 		this.actionApi_ = actionApi;
 		this.dispatch_ = dispatch;
@@ -109,6 +122,8 @@ export default class Api {
 			services: this.action_services.bind(this),
 			auth: route_auth,
 			events: route_events,
+			revisions: route_revisions,
+			mcp: route_mcp,
 		};
 
 		this.dispatch = this.dispatch.bind(this);
@@ -118,10 +133,10 @@ export default class Api {
 		return typeof this.token_ === 'function' ? this.token_() : this.token_;
 	}
 
-	private dispatch(action: any) {
+	private dispatch(action: { type: string; [key: string]: unknown }) {
 		if (action.type === 'API_AUTH_TOKEN_SET') {
 			this.authToken_ = {
-				value: action.value,
+				value: action.value as string,
 				status: AuthTokenStatus.Waiting,
 			};
 
@@ -162,6 +177,7 @@ export default class Api {
 	}
 
 	// Response can be any valid JSON object, so a string, and array or an object (key/value pairs).
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Body is per-route; the response shape is per-route (entity/list/null); the consumer narrows
 	public async route(method: RequestMethod, path: string, query: RequestQuery = null, body: any = null, files: RequestFile[] = null): Promise<any> {
 		if (!files) files = [];
 		if (!query) query = {};
@@ -200,7 +216,7 @@ export default class Api {
 				if (!this.bodyJson_) this.bodyJson_ = JSON.parse(this.body);
 
 				if (disallowedProperties) {
-					const filteredBody = Object.assign({}, this.bodyJson_);
+					const filteredBody = { ...this.bodyJson_ };
 					for (let i = 0; i < disallowedProperties.length; i++) {
 						const n = disallowedProperties[i];
 						delete filteredBody[n];
@@ -254,10 +270,10 @@ export default class Api {
 		if (request.query.token !== this.token) throw new ErrorForbidden('Invalid "token" parameter');
 	}
 
-	private async execServiceActionFromRequest_(externalApi: any, request: Request) {
+	private async execServiceActionFromRequest_(externalApi: Record<string, (args: Omit<Request, 'action'>)=> unknown>, request: Request) {
 		const action = externalApi[request.action];
 		if (!action) throw new ErrorNotFound(`Invalid action: ${request.action}`);
-		const args = Object.assign({}, request);
+		const args = { ...request };
 		delete args.action;
 		return action(args);
 	}

@@ -1,45 +1,17 @@
 import * as React from 'react';
-import { useRef, useCallback } from 'react';
+import { useRef, useCallback, useMemo } from 'react';
 import { ButtonSpec, DialogResult } from '@joplin/lib/services/plugins/api/types';
 import PluginService from '@joplin/lib/services/plugins/PluginService';
 import WebviewController from '@joplin/lib/services/plugins/WebviewController';
 import UserWebview, { Props as UserWebviewProps } from './UserWebview';
 import UserWebviewDialogButtonBar from './UserWebviewDialogButtonBar';
-const styled = require('styled-components').default;
+import { focus } from '@joplin/lib/utils/focusHandler';
+import Dialog from '@joplin/lib/components/Dialog';
 
 interface Props extends UserWebviewProps {
 	buttons: ButtonSpec[];
 	fitToContent: boolean;
 }
-
-const StyledRoot = styled.div`
-	display: flex;
-	flex: 1;
-	padding: 0;
-	margin: 0;
-	width: 100%;
-	height: 100%;
-	background-color: rgba(0,0,0,0.5);
-	box-sizing: border-box;
-	justify-content: center;
-	align-items: center;
-`;
-
-const Dialog = styled.div`
-	display: flex;
-	flex-direction: column;
-	background-color: ${(props: any) => props.theme.backgroundColor};
-	padding: ${(props: any) => `${props.theme.mainPadding}px`};
-	border-radius: 4px;
-	box-shadow: 0 6px 10px #00000077;
-	width: ${(props: any) => props.fitToContent ? 'auto' : '90vw'};
-	height: ${(props: any) => props.fitToContent ? 'auto' : '80vh'};
-`;
-
-const UserWebViewWrapper = styled.div`
-	display: flex;
-	flex: 1;
-`;
 
 function defaultButtons(): ButtonSpec[] {
 	return [
@@ -74,9 +46,9 @@ export default function UserWebviewDialog(props: Props) {
 	const buttons: ButtonSpec[] = (props.buttons ? props.buttons : defaultButtons()).map((b: ButtonSpec) => {
 		return {
 			...b,
-			onClick: () => {
+			onClick: async () => {
 				const response: DialogResult = { id: b.id };
-				const formData = webviewRef.current.formData();
+				const formData = await webviewRef.current.formData();
 				if (formData && Object.keys(formData).length) response.formData = formData;
 				viewController().closeWithResponse(response);
 			},
@@ -101,29 +73,35 @@ export default function UserWebviewDialog(props: Props) {
 		// We focus the dialog once it's ready to make sure that the ESC/Enter
 		// keyboard shortcuts are working.
 		// https://github.com/laurent22/joplin/issues/4474
-		if (webviewRef.current) webviewRef.current.focus();
+		if (webviewRef.current) focus('UserWebviewDialog', webviewRef.current);
 	}, []);
 
+	// When the iframe is isolated (security setting enabled), keyboard events
+	// like Escape don't reach the iframe content. We let the native <dialog>
+	// handle Escape by passing onCancel, but only when there's a dismiss button.
+	// https://github.com/laurent22/joplin/issues/13718
+	const onCancel = useMemo(() => {
+		return findDismissButton(buttons) ? onDismiss : undefined;
+	}, [buttons, onDismiss]);
+
 	return (
-		<StyledRoot>
-			<Dialog fitToContent={props.fitToContent}>
-				<UserWebViewWrapper>
-					<UserWebview
-						ref={webviewRef}
-						html={props.html}
-						scripts={props.scripts}
-						pluginId={props.pluginId}
-						viewId={props.viewId}
-						themeId={props.themeId}
-						borderBottom={false}
-						fitToContent={props.fitToContent}
-						onSubmit={onSubmit}
-						onDismiss={onDismiss}
-						onReady={onReady}
-					/>
-				</UserWebViewWrapper>
-				<UserWebviewDialogButtonBar buttons={buttons}/>
-			</Dialog>
-		</StyledRoot>
+		<Dialog className={`user-webview-dialog ${props.fitToContent ? '-fit' : ''}`} onCancel={onCancel}>
+			<div className='user-dialog-wrapper'>
+				<UserWebview
+					ref={webviewRef}
+					html={props.html}
+					scripts={props.scripts}
+					pluginId={props.pluginId}
+					viewId={props.viewId}
+					themeId={props.themeId}
+					borderBottom={false}
+					fitToContent={props.fitToContent}
+					onSubmit={onSubmit}
+					onDismiss={onDismiss}
+					onReady={onReady}
+				/>
+			</div>
+			<UserWebviewDialogButtonBar buttons={buttons}/>
+		</Dialog>
 	);
 }

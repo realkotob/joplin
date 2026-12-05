@@ -1,28 +1,37 @@
 import shim from './shim';
 import time from './time';
-import Logger from './Logger';
+import Logger from '@joplin/utils/Logger';
 import { _ } from './locale';
 
-const { stringify } = require('query-string');
+import { stringify } from 'query-string';
 const urlUtils = require('./urlUtils.js');
 const Buffer = require('buffer').Buffer;
 
 const logger = Logger.create('OneDriveApi');
 
+interface OneDriveAuth {
+	access_token: string;
+	refresh_token?: string;
+	token_type?: string;
+	expires_in?: number;
+}
+
+type ListenerCallback = (param: unknown)=> void;
+
 export default class OneDriveApi {
 
 	private clientId_: string;
 	private clientSecret_: string;
-	private auth_: any = null;
-	private accountProperties_: any = null;
+	private auth_: OneDriveAuth = null;
+	private accountProperties_: Record<string, unknown> = null;
 	private isPublic_: boolean;
-	private listeners_: Record<string, any>;
+	private listeners_: Record<string, ListenerCallback[]>;
 
 	// `isPublic` is to tell OneDrive whether the application is a "public" one (Mobile and desktop
 	// apps are considered "public"), in which case the secret should not be sent to the API.
 	// In practice the React Native app is public, and the Node one is not because we
 	// use a local server for the OAuth dance.
-	constructor(clientId: string, clientSecret: string, isPublic: boolean) {
+	public constructor(clientId: string, clientSecret: string, isPublic: boolean) {
 		this.clientId_ = clientId;
 		this.clientSecret_ = clientSecret;
 		this.auth_ = null;
@@ -33,68 +42,70 @@ export default class OneDriveApi {
 		};
 	}
 
-	isPublic() {
+	public isPublic() {
 		return this.isPublic_;
 	}
 
-	dispatch(eventName: string, param: any) {
+	public dispatch(eventName: string, param: unknown) {
 		const ls = this.listeners_[eventName];
 		for (let i = 0; i < ls.length; i++) {
 			ls[i](param);
 		}
 	}
 
-	on(eventName: string, callback: Function) {
+	public on(eventName: string, callback: ListenerCallback) {
 		this.listeners_[eventName].push(callback);
 	}
 
-	tokenBaseUrl() {
+	public tokenBaseUrl() {
 		return 'https://login.microsoftonline.com/common/oauth2/v2.0/token';
 	}
 
-	nativeClientRedirectUrl() {
+	public nativeClientRedirectUrl() {
 		return 'https://login.microsoftonline.com/common/oauth2/nativeclient';
 	}
 
-	auth(): any {
+	public auth(): OneDriveAuth {
 		return this.auth_;
 	}
 
-	setAuth(auth: any) {
+	public setAuth(auth: OneDriveAuth) {
 		this.auth_ = auth;
 		this.dispatch('authRefreshed', this.auth());
 	}
 
-	token() {
+	public token() {
 		return this.auth_ ? this.auth_.access_token : null;
 	}
 
-	clientId() {
+	public clientId() {
 		return this.clientId_;
 	}
 
-	clientSecret() {
+	public clientSecret() {
 		return this.clientSecret_;
 	}
 
-	async appDirectory() {
+	public async appDirectory() {
 		const driveId = this.accountProperties_.driveId;
 		const r = await this.execJson('GET', `/me/drives/${driveId}/special/approot`);
 		return `${r.parentReference.path}/${r.name}`;
 	}
 
-	authCodeUrl(redirectUri: string) {
-		const query = {
+	public authCodeUrl(redirectUri: string, state: string | null = null) {
+		const query: Record<string, string> = {
 			client_id: this.clientId_,
 			scope: 'files.readwrite offline_access sites.readwrite.all',
 			response_type: 'code',
 			redirect_uri: redirectUri,
+			prompt: 'login',
 		};
+		if (state) query.state = state;
 		return `https://login.microsoftonline.com/common/oauth2/v2.0/authorize?${stringify(query)}`;
 	}
 
-	async execTokenRequest(code: string, redirectUri: string) {
-		const body: any = {};
+	public async execTokenRequest(code: string, redirectUri: string) {
+		const body: Record<string, string> = {};
 		body['client_id'] = this.clientId();
 		if (!this.isPublic()) body['client_secret'] = this.clientSecret();
 		body['code'] = code;
@@ -125,12 +136,13 @@ export default class OneDriveApi {
 		}
 	}
 
-	oneDriveErrorResponseToError(errorResponse: any) {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Returned error is augmented downstream with code/error/request/headers/body fields by the exec retry loop
+	public oneDriveErrorResponseToError(errorResponse: { error?: { message?: string; code?: string; innerError?: unknown } } | null): any {
 		if (!errorResponse) return new Error('Undefined error');
 
 		if (errorResponse.error) {
 			const e = errorResponse.error;
-			const output: any = new Error(e.message);
+			const output = new Error(e.message) as Error & { code?: string; innerError?: unknown };
 			if (e.code) output.code = e.code;
 			if (e.innerError) output.innerError = e.innerError;
 			return output;
@@ -139,8 +151,9 @@ export default class OneDriveApi {
 		}
 	}
 
-	async uploadChunk(url: string, handle: any, buffer: any, options: any) {
-		options = Object.assign({}, options);
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- handle is platform-specific fs handle; buffer is Buffer | string; options is the FetchOptions bag passed to shim.fetch with extra contentLength/startByte fields
+	public async uploadChunk(url: string, handle: any, buffer: any, options: any) {
+		options = { ...options };
 		if (!options.method) { options.method = 'POST'; }
 
 		if (!options.contentLength) throw new Error('uploadChunk: contentLength is missing');
@@ -157,11 +170,12 @@ export default class OneDriveApi {
 		delete options.contentLength;
 		delete options.startByte;
 
-		const response = await shim.fetch(url,options);
+		const response = await shim.fetch(url, options);
 		return response;
 	}
 
-	async uploadBigFile(url: string, options: any) {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- options is a FetchOptions bag with headers/body/path used by uploadChunk and shim.fetch
+	public async uploadBigFile(url: string, options: any) {
 		const response = await shim.fetch(url, {
 			method: 'POST',
 			headers: {
@@ -203,7 +217,7 @@ export default class OneDriveApi {
 					}
 					logger.debug(`Uploading File Fragment ${(startByte / 1048576).toFixed(2)} - ${(endByte / 1048576).toFixed(2)} from ${(byteSize / 1048576).toFixed(2)} Mbit ...`);
 					const headers = {
-						'Content-Length': contentLength,
+						'Content-Length': `${contentLength}`,
 						'Content-Range': `bytes ${startByte}-${endByte}/${byteSize}`,
 						'Content-Type': 'application/octet-stream; charset=utf-8',
 					};
@@ -226,7 +240,36 @@ export default class OneDriveApi {
 		}
 	}
 
-	async exec(method: string, path: string, query: any = null, data: any = null, options: any = null) {
+	// Takes an object in the form
+	//   { headers: { Authorization: "token here" } }
+	// or
+	//   { Authorization: "token here" }
+	// Intended to be used for before logging objects that could potentially have an
+	// Authorization token.
+	public authorizationTokenRemoved(data: unknown, depth = 0): unknown {
+		if (!data || typeof data !== 'object') {
+			return data;
+		}
+
+		if (depth > 5) {
+			return '[[depth-exceeded]]';
+		}
+
+		const newData: Record<string, unknown> = {};
+		const dataObj = data as Record<string, unknown>;
+		for (const key in dataObj) {
+			if (key === 'Authorization') {
+				newData[key] = '[[DELETED]]';
+			} else {
+				newData[key] = this.authorizationTokenRemoved(dataObj[key], depth + 1);
+			}
+		}
+
+		return newData;
+	}
+
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- query is route-specific URL params; data is the request body (string|object|Buffer); options is the FetchOptions bag
+	public async exec(method: string, path: string, query: any = null, data: any = null, options: any = null) {
 		if (!path) throw new Error('Path is required');
 
 		method = method.toUpperCase();
@@ -235,11 +278,11 @@ export default class OneDriveApi {
 		if (!options.headers) options.headers = {};
 		if (!options.target) options.target = 'string';
 
-		if (method != 'GET') {
+		if (method !== 'GET') {
 			options.method = method;
 		}
 
-		if (method == 'PATCH' || method == 'POST') {
+		if (method === 'PATCH' || method === 'POST') {
 			options.headers['Content-Type'] = 'application/json';
 			if (data) data = JSON.stringify(data);
 		}
@@ -267,6 +310,7 @@ export default class OneDriveApi {
 			options.headers['Authorization'] = `bearer ${this.token()}`;
 			options.headers['User-Agent'] = `ISV|Joplin|Joplin/${shim.appVersion()}`;
 
+			// eslint-disable-next-line @typescript-eslint/no-explicit-any -- error here is a network/HTTP error with platform-specific fields (code, error, request, headers, body) accessed by later catch blocks
 			const handleRequestRepeat = async (error: any, sleepSeconds: number = null) => {
 				sleepSeconds ??= (i + 1) * 5;
 				logger.info(`Got error below - retrying (${i})...`);
@@ -278,9 +322,9 @@ export default class OneDriveApi {
 			try {
 				if (path.includes('/createUploadSession')) {
 					response = await this.uploadBigFile(url, options);
-				} else if (options.source == 'file' && (method == 'POST' || method == 'PUT')) {
+				} else if (options.source === 'file' && (method === 'POST' || method === 'PUT')) {
 					response = await shim.uploadBlob(url, options);
-				} else if (options.target == 'string') {
+				} else if (options.target === 'string') {
 					response = await shim.fetch(url, options);
 				} else {
 					// file
@@ -310,11 +354,11 @@ export default class OneDriveApi {
 
 				const error = this.oneDriveErrorResponseToError(errorResponse);
 
-				if (error.code == 'InvalidAuthenticationToken' || error.code == 'unauthenticated') {
+				if (error.code === 'InvalidAuthenticationToken' || error.code === 'unauthenticated') {
 					logger.info('Token expired: refreshing...');
 					await this.refreshAccessToken();
 					continue;
-				} else if (error && ((error.error && error.error.code == 'generalException') || error.code == 'generalException' || error.code == 'EAGAIN')) {
+				} else if (error && ((error.error && error.error.code === 'generalException') || error.code === 'generalException' || error.code === 'EAGAIN')) {
 					// Rare error (one Google hit) - I guess the request can be repeated
 					// { error:
 					//    { code: 'generalException',
@@ -341,20 +385,40 @@ export default class OneDriveApi {
 
 					await handleRequestRepeat(error);
 					continue;
-				} else if (error?.code === 'activityLimitReached' && response?.headers?._headers['retry-after'][0] && !isNaN(Number(response?.headers?._headers['retry-after'][0]))) {
+				} else if (error?.code === 'activityLimitReached') {
 					// Wait for OneDrive throttling
 					// Relavent Microsoft Docs: https://docs.microsoft.com/en-us/sharepoint/dev/general-development/how-to-avoid-getting-throttled-or-blocked-in-sharepoint-online#best-practices-to-handle-throttling
 					// Decrement retry count as multiple sync threads will cause repeated throttling errors - this will wait until throttling is resolved to continue, preventing a hard stop on the sync
 					i--;
-					const sleepSeconds = response.headers._headers['retry-after'][0];
+
+					const retryAfter = response.headers?.get?.('retry-after') ?? '1';
+					let sleepSeconds = parseFloat(retryAfter);
+
+					if (isNaN(sleepSeconds)) {
+						sleepSeconds = 5;
+					}
+
 					logger.info(`OneDrive Throttle, sync thread sleeping for ${sleepSeconds} seconds...`);
-					await handleRequestRepeat(error, Number(sleepSeconds));
+					await handleRequestRepeat(error, sleepSeconds);
 					continue;
-				} else if (error.code == 'itemNotFound' && method == 'DELETE') {
+				} else if (error.code === 'itemNotFound' && method === 'DELETE') {
 					// Deleting a non-existing item is ok - noop
 					return;
 				} else {
-					error.request = `${method} ${url} ${JSON.stringify(query)} ${JSON.stringify(data)} ${JSON.stringify(options)}`;
+					let debugSafeOptions = { ...options };
+					// The .agent property can't be converted to JSON
+					if (debugSafeOptions.agent) {
+						debugSafeOptions.agent = '[[agent]]';
+					}
+					debugSafeOptions = this.authorizationTokenRemoved(debugSafeOptions);
+
+					error.request = [
+						method,
+						url,
+						JSON.stringify(query),
+						JSON.stringify(this.authorizationTokenRemoved(data)),
+						JSON.stringify(debugSafeOptions),
+					].join(' ');
 					error.headers = await response.headers;
 					throw error;
 				}
@@ -366,14 +430,18 @@ export default class OneDriveApi {
 		throw new Error(`Could not execute request after multiple attempts: ${method} ${url}`);
 	}
 
-	setAccountProperties(accountProperties: any) {
+	public setAccountProperties(accountProperties: Record<string, unknown>) {
 		this.accountProperties_ = accountProperties;
 	}
 
-	async execAccountPropertiesRequest() {
+	public get accountProperties() {
+		return { ...this.accountProperties_ };
+	}
+
+	public async execAccountPropertiesRequest() {
 
 		try {
-			const response = await this.exec('GET','https://graph.microsoft.com/v1.0/me/drive');
+			const response = await this.exec('GET', 'https://graph.microsoft.com/v1.0/me/drive');
 			const data = await response.json();
 			const accountProperties = { accountType: data.driveType, driveId: data.id };
 			return accountProperties;
@@ -382,7 +450,8 @@ export default class OneDriveApi {
 		}
 	}
 
-	async execJson(method: string, path: string, query: any = null, data: any = null) {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- See exec above
+	public async execJson(method: string, path: string, query: any = null, data: any = null) {
 		const response = await this.exec(method, path, query, data);
 		const errorResponseText = await response.text();
 		try {
@@ -395,19 +464,20 @@ export default class OneDriveApi {
 		}
 	}
 
-	async execText(method: string, path: string, query: any = null, data: any = null) {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- See exec above
+	public async execText(method: string, path: string, query: any = null, data: any = null) {
 		const response = await this.exec(method, path, query, data);
 		const output = await response.text();
 		return output;
 	}
 
-	async refreshAccessToken() {
+	public async refreshAccessToken() {
 		if (!this.auth_ || !this.auth_.refresh_token) {
 			this.setAuth(null);
 			throw new Error(_('Cannot refresh token: authentication data is missing. Starting the synchronisation again may fix the problem.'));
 		}
 
-		const body: any = {};
+		const body: Record<string, string> = {};
 		body['client_id'] = this.clientId();
 		if (!this.isPublic()) body['client_secret'] = this.clientSecret();
 		body['refresh_token'] = this.auth_.refresh_token;

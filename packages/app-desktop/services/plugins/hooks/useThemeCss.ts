@@ -2,14 +2,14 @@ import { useEffect, useState } from 'react';
 import { themeStyle } from '@joplin/lib/theme';
 import shim from '@joplin/lib/shim';
 import Setting from '@joplin/lib/models/Setting';
-const { camelCaseToDash, formatCssSize } = require('@joplin/lib/string-utils');
+import { camelCaseToDash, formatCssSize } from '@joplin/lib/string-utils';
 
 interface HookDependencies {
 	pluginId: string;
 	themeId: number;
 }
 
-function themeToCssVariables(theme: any) {
+function themeToCssVariables(theme: Record<string, unknown>) {
 	const lines = [];
 	lines.push(':root {');
 
@@ -36,16 +36,18 @@ export default function useThemeCss(dep: HookDependencies) {
 	const [cssFilePath, setCssFilePath] = useState('');
 
 	useEffect(() => {
-		if (cssFilePath) return () => {};
-
 		let cancelled = false;
 
 		async function createThemeStyleSheet() {
 			const theme = themeStyle(themeId);
 			const css = themeToCssVariables(theme);
 			const filePath = `${Setting.value('tempDir')}/plugin_${pluginId}_theme_${themeId}.css`;
-			await shim.fsDriver().writeFile(filePath, css, 'utf8');
-			if (cancelled) return;
+
+			if (!(await shim.fsDriver().exists(filePath))) {
+				await shim.fsDriver().writeFile(filePath, css, 'utf8');
+				if (cancelled) return;
+			}
+
 			setCssFilePath(filePath);
 		}
 
@@ -54,7 +56,7 @@ export default function useThemeCss(dep: HookDependencies) {
 		return () => {
 			cancelled = true;
 		};
-	}, [pluginId, themeId, cssFilePath]);
+	}, [pluginId, themeId]);
 
 	return cssFilePath;
 }

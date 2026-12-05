@@ -1,44 +1,48 @@
 import Setting, { Env } from './models/Setting';
-import Logger, { TargetType, LoggerWrapper } from './Logger';
+import Logger, { TargetType, LoggerWrapper } from '@joplin/utils/Logger';
 import shim from './shim';
+import { setupProxySettings } from './shim-init-node';
 import BaseService from './services/BaseService';
-import reducer, { setStore } from './reducer';
-import KeychainServiceDriver from './services/keychain/KeychainServiceDriver.node';
-import KeychainServiceDriverDummy from './services/keychain/KeychainServiceDriver.dummy';
-import { _, setLocale } from './locale';
+import reducer, { defaultWindowId, getNotesParent, serializeNotesParent, setStore, State } from './reducer';
+import KeychainServiceDriverNode from './services/keychain/KeychainServiceDriver.node';
+import KeychainServiceDriverElectron from './services/keychain/KeychainServiceDriver.electron';
+import { setLocale } from './locale';
 import KvStore from './services/KvStore';
+import AiService from './services/ai/AiService';
+import { embeddingAvailability } from './services/ai/availability';
+import EmbeddingIndexer from './services/ai/EmbeddingIndexer';
 import SyncTargetJoplinServer from './SyncTargetJoplinServer';
+import SyncTargetJoplinServerSAML from './SyncTargetJoplinServerSAML';
 import SyncTargetOneDrive from './SyncTargetOneDrive';
 import { createStore, applyMiddleware, Store } from 'redux';
-const { defaultState, stateUtils } = require('./reducer');
+import { defaultState, stateUtils } from './reducer';
 import JoplinDatabase from './JoplinDatabase';
-const { FoldersScreenUtils } = require('./folders-screen-utils.js');
-const { DatabaseDriverNode } = require('./database-driver-node.js');
+import { cancelTimers as folderScreenUtilsCancelTimers, refreshFolders, scheduleRefreshFolders } from './folders-screen-utils';
+import { DatabaseDriverNode } from './database-driver-node';
 import BaseModel from './BaseModel';
 import Folder from './models/Folder';
 import BaseItem from './models/BaseItem';
 import Note from './models/Note';
 import Tag from './models/Tag';
-const { splitCommandString } = require('./string-utils.js');
+import { splitCommandString } from '@joplin/utils';
+import { setDateFormat, setTimeFormat, setTimeLocale } from '@joplin/utils/time';
 import { reg } from './registry';
 import time from './time';
 import BaseSyncTarget from './BaseSyncTarget';
-const reduxSharedMiddleware = require('./components/shared/reduxSharedMiddleware');
-const os = require('os');
-const fs = require('fs-extra');
-import JoplinError from './JoplinError';
-const EventEmitter = require('events');
-const syswidecas = require('./vendor/syswide-cas');
+import dns = require('dns');
+import reduxSharedMiddleware from './components/shared/reduxSharedMiddleware';
+import fs = require('fs-extra');
+import { EventEmitter } from 'events';
 import SyncTargetRegistry from './SyncTargetRegistry';
-const SyncTargetFilesystem = require('./SyncTargetFilesystem.js');
-const SyncTargetNextcloud = require('./SyncTargetNextcloud.js');
-const SyncTargetWebDAV = require('./SyncTargetWebDAV.js');
-const SyncTargetDropbox = require('./SyncTargetDropbox.js');
+import SyncTargetFilesystem from './SyncTargetFilesystem';
+import SyncTargetNextcloud from './SyncTargetNextcloud';
+import SyncTargetWebDAV from './SyncTargetWebDAV';
+import SyncTargetDropbox from './SyncTargetDropbox';
 const SyncTargetAmazonS3 = require('./SyncTargetAmazonS3.js');
 import EncryptionService from './services/e2ee/EncryptionService';
 import ResourceFetcher from './services/ResourceFetcher';
-import SearchEngineUtils from './services/searchengine/SearchEngineUtils';
-import SearchEngine from './services/searchengine/SearchEngine';
+import SearchEngineUtils from './services/search/SearchEngineUtils';
+import SearchEngine, { ComplexTerm, ProcessResultsRow } from './services/search/SearchEngine';
 import RevisionService from './services/RevisionService';
 import ResourceService from './services/ResourceService';
 import DecryptionWorker from './services/DecryptionWorker';
@@ -47,38 +51,75 @@ import MigrationService from './services/MigrationService';
 import ShareService from './services/share/ShareService';
 import handleSyncStartupOperation from './services/synchronizer/utils/handleSyncStartupOperation';
 import SyncTargetJoplinCloud from './SyncTargetJoplinCloud';
-const { toSystemSlashes } = require('./path-utils');
-const { setAutoFreeze } = require('immer');
+import { setAutoFreeze } from 'immer';
 import { getEncryptionEnabled } from './services/synchronizer/syncInfoUtils';
-import { loadMasterKeysFromSettings, migrateMasterPassword } from './services/e2ee/utils';
+import { loadMasterKeysFromSettings, migrateMasterPassword, migratePpk } from './services/e2ee/utils';
+import { ALL_NOTES_FILTER_ID } from './reserved-ids';
 import SyncTargetNone from './SyncTargetNone';
-import { setRSA } from './services/e2ee/ppk';
-import RSA from './services/e2ee/RSA.node';
+import { setRSA } from './services/e2ee/ppk/ppk';
+import RSA from './services/e2ee/ppk/RSA.node';
+import Resource from './models/Resource';
+import { ProfileConfig } from './services/profileConfig/types';
+import initProfile from './services/profileConfig/initProfile';
+import { parseShareCache } from './services/share/reducer';
+import RotatingLogs from './RotatingLogs';
+import { FolderEntity, NoteEntity } from './services/database/types';
+import { join } from 'path';
+import processStartFlags from './utils/processStartFlags';
+import { setupAutoDeletion } from './services/trash/permanentlyDeleteOldItems';
+import determineProfileAndBaseDir from './determineBaseAppDirs';
+import NavService from './services/NavService';
+import getAppName from './getAppName';
+import PerformanceLogger from './PerformanceLogger';
+import Synchronizer from './Synchronizer';
+import NoteLockKey from './services/noteLock/NoteLockKey';
+import isNoteLockEnabled from './services/noteLock/isNoteLockEnabled';
+import NoteLockSession from './services/noteLock/NoteLockSession';
+import NoteLockService from './services/noteLock/NoteLockService';
+import setExtraRootCertificates from './utils/tls/setExtraRootCertificates';
+import { BuiltInMetadataKeys } from './models/settings/builtInMetadata';
 
 const appLogger: LoggerWrapper = Logger.create('App');
+const perfLogger = PerformanceLogger.create();
 
 // const ntpClient = require('./vendor/ntp-client');
 // ntpClient.dgram = require('dgram');
 
-interface StartOptions {
+export interface StartOptions {
 	keychainEnabled?: boolean;
+	setupGlobalLogger?: boolean;
+	rootProfileDir?: string;
+	appName?: string;
+	appId?: string;
 }
+export const safeModeFlagFilename = 'force-safe-mode-on-next-start';
+
+export const shouldPreserveSelectedNoteOnSmartFilterSelect = (state: State, smartFilterId: string) => {
+	if (smartFilterId !== ALL_NOTES_FILTER_ID) return true;
+
+	const selectedNote = stateUtils.selectedNote(state);
+	return !!selectedNote && !selectedNote.deleted_time && !selectedNote.is_conflict;
+};
 
 export default class BaseApplication {
 
-	private eventEmitter_: any;
-	private scheduleAutoAddResourcesIID_: any = null;
-	private database_: any = null;
+	private eventEmitter_: EventEmitter;
+	private scheduleAutoAddResourcesIID_: ReturnType<typeof shim.setTimeout> = null;
+	protected database_: JoplinDatabase = null;
+	private profileConfig_: ProfileConfig = null;
+	private refreshNotesEvent_ = { cancelled: false };
 
-	protected showStackTraces_: boolean = false;
-	protected showPromptString_: boolean = false;
+	protected showStackTraces_ = false;
+	protected showPromptString_ = false;
 
 	// Note: this is basically a cache of state.selectedFolderId. It should *only*
 	// be derived from the state and not set directly since that would make the
 	// state and UI out of sync.
-	private currentFolder_: any = null;
+	protected currentFolder_: FolderEntity = null;
 
-	protected store_: Store<any> = null;
+	protected store_: Store<State> = null;
+
+	private rotatingLogs: RotatingLogs;
 
 	public constructor() {
 		this.eventEmitter_ = new EventEmitter();
@@ -93,9 +134,10 @@ export default class BaseApplication {
 		await ResourceFetcher.instance().destroy();
 		await SearchEngine.instance().destroy();
 		await DecryptionWorker.instance().destroy();
-		await FoldersScreenUtils.cancelTimers();
+		await folderScreenUtilsCancelTimers();
 		await BaseItem.revisionService_.cancelTimers();
 		await ResourceService.instance().cancelTimers();
+		await EmbeddingIndexer.instance().stopRunInBackground();
 		await reg.cancelTimers();
 
 		this.eventEmitter_.removeAllListeners();
@@ -109,6 +151,9 @@ export default class BaseApplication {
 		ResourceService.isRunningInBackground_ = false;
 		// ResourceService.isRunningInBackground_ = false;
 		ResourceFetcher.instance_ = null;
+		NoteLockService.destroyInstance();
+		NoteLockSession.destroyInstance();
+		NoteLockKey.destroyInstance();
 		EncryptionService.instance_ = null;
 		DecryptionWorker.instance_ = null;
 
@@ -138,9 +183,9 @@ export default class BaseApplication {
 		this.switchCurrentFolder(newFolder);
 	}
 
-	public switchCurrentFolder(folder: any) {
+	public switchCurrentFolder(folder: FolderEntity) {
 		if (!this.hasGui()) {
-			this.currentFolder_ = Object.assign({}, folder);
+			this.currentFolder_ = { ...folder };
 			Setting.setValue('activeFolderId', folder ? folder.id : '');
 		} else {
 			this.dispatch({
@@ -152,132 +197,27 @@ export default class BaseApplication {
 
 	// Handles the initial flags passed to main script and
 	// returns the remaining args.
-	private async handleStartFlags_(argv: string[], setDefaults: boolean = true) {
-		const matched: any = {};
-		argv = argv.slice(0);
-		argv.splice(0, 2); // First arguments are the node executable, and the node JS file
+	private async handleStartFlags_(argv: string[], setDefaults = true) {
+		const flags = await processStartFlags(argv, setDefaults);
 
-		while (argv.length) {
-			const arg = argv[0];
-			const nextArg = argv.length >= 2 ? argv[1] : null;
-
-			if (arg == '--profile') {
-				if (!nextArg) throw new JoplinError(_('Usage: %s', '--profile <dir-path>'), 'flagError');
-				matched.profileDir = nextArg;
-				argv.splice(0, 2);
-				continue;
-			}
-
-			if (arg == '--no-welcome') {
-				matched.welcomeDisabled = true;
-				argv.splice(0, 1);
-				continue;
-			}
-
-			if (arg == '--env') {
-				if (!nextArg) throw new JoplinError(_('Usage: %s', '--env <dev|prod>'), 'flagError');
-				matched.env = nextArg;
-				argv.splice(0, 2);
-				continue;
-			}
-
-			if (arg == '--is-demo') {
-				Setting.setConstant('isDemo', true);
-				argv.splice(0, 1);
-				continue;
-			}
-
-			if (arg == '--open-dev-tools') {
-				Setting.setConstant('flagOpenDevTools', true);
-				argv.splice(0, 1);
-				continue;
-			}
-
-			if (arg == '--debug') {
-				// Currently only handled by ElectronAppWrapper (isDebugMode property)
-				argv.splice(0, 1);
-				continue;
-			}
-
-			if (arg == '--update-geolocation-disabled') {
-				Note.updateGeolocationEnabled_ = false;
-				argv.splice(0, 1);
-				continue;
-			}
-
-			if (arg == '--stack-trace-enabled') {
-				this.showStackTraces_ = true;
-				argv.splice(0, 1);
-				continue;
-			}
-
-			if (arg == '--log-level') {
-				if (!nextArg) throw new JoplinError(_('Usage: %s', '--log-level <none|error|warn|info|debug>'), 'flagError');
-				matched.logLevel = Logger.levelStringToId(nextArg);
-				argv.splice(0, 2);
-				continue;
-			}
-
-			if (arg.indexOf('-psn') === 0) {
-				// Some weird flag passed by macOS - can be ignored.
-				// https://github.com/laurent22/joplin/issues/480
-				// https://stackoverflow.com/questions/10242115
-				argv.splice(0, 1);
-				continue;
-			}
-
-			if (arg === '--enable-logging') {
-				// Electron-specific flag used for debugging - ignore it
-				argv.splice(0, 1);
-				continue;
-			}
-
-			if (arg === '--dev-plugins') {
-				Setting.setConstant('startupDevPlugins', nextArg.split(',').map(p => p.trim()));
-				argv.splice(0, 2);
-				continue;
-			}
-
-			if (arg.indexOf('--remote-debugging-port=') === 0) {
-				// Electron-specific flag used for debugging - ignore it. Electron expects this flag in '--x=y' form, a single string.
-				argv.splice(0, 1);
-				continue;
-			}
-
-			if (arg === '--no-sandbox') {
-				// Electron-specific flag for running the app without chrome-sandbox
-				// Allows users to use it as a workaround for the electron+AppImage issue
-				// https://github.com/laurent22/joplin/issues/2246
-				argv.splice(0, 1);
-				continue;
-			}
-
-			if (arg.indexOf('--user-data-dir=') === 0) {
-				// Electron-specific flag. Allows users to run the app with chromedriver.
-				argv.splice(0, 1);
-				continue;
-			}
-
-			if (arg.length && arg[0] == '-') {
-				throw new JoplinError(_('Unknown flag: %s', arg), 'flagError');
-			} else {
-				break;
-			}
+		if (flags.matched.showStackTraces) {
+			this.showStackTraces_ = true;
 		}
 
-		if (setDefaults) {
-			if (!matched.logLevel) matched.logLevel = Logger.LEVEL_INFO;
-			if (!matched.env) matched.env = 'prod';
-			if (!matched.devPlugins) matched.devPlugins = [];
+		// Work around issues with ipv6 resolution -- default to ipv4first.
+		// (possibly incorrect URL serialization see https://github.com/mswjs/msw/issues/1388#issuecomment-1241180921).
+		// See also https://github.com/node-fetch/node-fetch/issues/1624#issuecomment-1407717012
+		if (flags.matched.allowOverridingDnsResultOrder) {
+			dns.setDefaultResultOrder('ipv4first');
 		}
 
 		return {
-			matched: matched,
-			argv: argv,
+			matched: flags.matched,
+			argv: flags.argv,
 		};
 	}
 
-	public on(eventName: string, callback: Function) {
+	public on(eventName: string, callback: (...args: unknown[])=> void) {
 		return this.eventEmitter_.on(eventName, callback);
 	}
 
@@ -286,8 +226,14 @@ export default class BaseApplication {
 		process.exit(code);
 	}
 
-	public async refreshNotes(state: any, useSelectedNoteId: boolean = false, noteHash: string = '') {
-		let parentType = state.notesParentType;
+	public async refreshNotes(state: State, useSelectedNoteId = false, noteHash = '') {
+		// Return before cancelling so a refresh for an inactive window cannot cancel the active window refresh.
+		if (this.store().getState().windowId !== state.windowId) return;
+
+		this.refreshNotesEvent_.cancelled = true;
+		const event = { cancelled: false };
+		this.refreshNotesEvent_ = event;
+		let parentType: string | number = state.notesParentType;
 		let parentId = null;
 
 		if (parentType === 'Folder') {
@@ -318,8 +264,9 @@ export default class BaseApplication {
 			parentId: parentId,
 		});
 
-		let notes = [];
-		let highlightedWords = [];
+		let notes: NoteEntity[] = [];
+		let highlightedWords: (ComplexTerm | string)[] = [];
+		let searchResults: ProcessResultsRow[] = [];
 
 		if (parentId) {
 			if (parentType === Folder.modelType()) {
@@ -328,7 +275,9 @@ export default class BaseApplication {
 				notes = await Tag.notes(parentId, options);
 			} else if (parentType === BaseModel.TYPE_SEARCH) {
 				const search = BaseModel.byId(state.searches, parentId);
-				notes = await SearchEngineUtils.notesForQuery(search.query_pattern, true);
+				const response = await SearchEngineUtils.notesForQuery(search.query_pattern, true, { appendWildCards: true });
+				notes = response.notes;
+				searchResults = response.results;
 				const parsedQuery = await SearchEngine.instance().parseQuery(search.query_pattern);
 				highlightedWords = SearchEngine.instance().allParsedQueryTerms(parsedQuery);
 			} else if (parentType === BaseModel.TYPE_SMART_FILTER) {
@@ -336,9 +285,20 @@ export default class BaseApplication {
 			}
 		}
 
+		// The active window may have changed while the note query was running. Applying this
+		// result to another window would replace its note list and selection with stale state.
+		if (this.store().getState().windowId !== state.windowId) return;
+
+		if (event.cancelled) return;
+
 		this.store().dispatch({
 			type: 'SET_HIGHLIGHTED',
 			words: highlightedWords,
+		});
+
+		this.store().dispatch({
+			type: 'SEARCH_RESULTS_SET',
+			value: searchResults,
 		});
 
 		this.store().dispatch({
@@ -382,7 +342,7 @@ export default class BaseApplication {
 		}
 	}
 
-	private resourceFetcher_downloadComplete(event: any) {
+	private resourceFetcher_downloadComplete(event: { id?: string; encrypted?: boolean }) {
 		if (event.encrypted) {
 			void DecryptionWorker.instance().scheduleStart();
 		}
@@ -392,14 +352,14 @@ export default class BaseApplication {
 		ResourceFetcher.instance().scheduleAutoAddResources();
 	}
 
-	reducerActionToString(action: any) {
-		const o = [action.type];
+	public reducerActionToString(action: { type: string; [key: string]: unknown }) {
+		const o: unknown[] = [action.type];
 		if ('id' in action) o.push(action.id);
 		if ('noteId' in action) o.push(action.noteId);
 		if ('folderId' in action) o.push(action.folderId);
 		if ('tagId' in action) o.push(action.tagId);
-		if ('tag' in action) o.push(action.tag.id);
-		if ('folder' in action) o.push(action.folder.id);
+		if ('tag' in action) o.push((action.tag as { id: string }).id);
+		if ('folder' in action) o.push((action.folder as { id: string }).id);
 		if ('notesSource' in action) o.push(JSON.stringify(action.notesSource));
 		return o.join(', ');
 	}
@@ -413,6 +373,7 @@ export default class BaseApplication {
 	}
 
 	public generalMiddlewareFn() {
+		// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Redux middleware/store/next types are heterogeneous across app-cli/desktop/mobile reducers; matches generalMiddleware override signature
 		const middleware = (store: any) => (next: any) => (action: any) => {
 			return this.generalMiddleware(store, next, action);
 		};
@@ -420,10 +381,27 @@ export default class BaseApplication {
 		return middleware;
 	}
 
-	protected async applySettingsSideEffects(action: any = null) {
-		const sideEffects: any = {
+	// Starts or stops the embedding indexer to match current state. Called
+	// from the settings-side-effects path (on ai.enabled / ai.embedding.enabled
+	// toggles) and from app startup. Gates on the shared embeddingAvailability
+	// helper so the same preconditions used by the panel/settings UI control
+	// whether the background indexer runs.
+	protected async applyEmbeddingIndexerState() {
+		if (embeddingAvailability().available) {
+			await EmbeddingIndexer.instance().runInBackground();
+		} else {
+			await EmbeddingIndexer.instance().stopRunInBackground();
+		}
+	}
+
+	protected async applySettingsSideEffects(action: { type?: string; key?: string; keys?: string[] } = null) {
+		type SideEffects = Partial<Record<BuiltInMetadataKeys, ()=> Promise<void>>>;
+		const sideEffects: SideEffects = {
 			'dateFormat': async () => {
 				time.setLocale(Setting.value('locale'));
+				setTimeLocale(Setting.value('locale'));
+				setDateFormat(Setting.value('dateFormat'));
+				setTimeFormat(Setting.value('timeFormat'));
 				time.setDateFormat(Setting.value('dateFormat'));
 				time.setTimeFormat(Setting.value('timeFormat'));
 			},
@@ -431,12 +409,22 @@ export default class BaseApplication {
 				process.env['NODE_TLS_REJECT_UNAUTHORIZED'] = Setting.value('net.ignoreTlsErrors') ? '0' : '1';
 			},
 			'net.customCertificates': async () => {
-				const caPaths = Setting.value('net.customCertificates').split(',');
-				for (let i = 0; i < caPaths.length; i++) {
-					const f = caPaths[i].trim();
-					if (!f) continue;
-					syswidecas.addCAs(f);
+				const caPaths = Setting.value('net.customCertificates')
+					.split(',')
+					.filter(path => !!path.trim());
+				try {
+					await setExtraRootCertificates(caPaths.map(path => ({ path })));
+				} catch (error) {
+					this.logger().error('Failed to add extra CA certificates:', error);
 				}
+			},
+			'net.proxyEnabled': async () => {
+				setupProxySettings({
+					maxConcurrentConnections: Setting.value('sync.maxConcurrentConnections'),
+					proxyTimeout: Setting.value('net.proxyTimeout'),
+					proxyEnabled: Setting.value('net.proxyEnabled'),
+					proxyUrl: Setting.value('net.proxyUrl'),
+				});
 			},
 
 			// Note: this used to run when "encryption.enabled" was changed, but
@@ -446,17 +434,22 @@ export default class BaseApplication {
 			// - All the calls below are cheap or do nothing if there's nothing
 			//   to do.
 			'syncInfoCache': async () => {
+				appLogger.info('"syncInfoCache" was changed - setting up encryption related code');
+
+				// The note lock session only detects a synced key change lazily; polling here locks
+				// it (and notifies the UI) as soon as the change arrives.
+				if (isNoteLockEnabled()) NoteLockSession.instance().isUnlocked();
+
+				await loadMasterKeysFromSettings(EncryptionService.instance());
+				const loadedMasterKeyIds = EncryptionService.instance().loadedMasterKeyIds();
+
+				this.dispatch({
+					type: 'MASTERKEY_REMOVE_NOT_LOADED',
+					ids: loadedMasterKeyIds,
+				});
+
 				if (this.hasGui()) {
-					appLogger.info('"syncInfoCache" was changed - setting up encryption related code');
-
-					await loadMasterKeysFromSettings(EncryptionService.instance());
 					void DecryptionWorker.instance().scheduleStart();
-					const loadedMasterKeyIds = EncryptionService.instance().loadedMasterKeyIds();
-
-					this.dispatch({
-						type: 'MASTERKEY_REMOVE_NOT_LOADED',
-						ids: loadedMasterKeyIds,
-					});
 
 					// Schedule a sync operation so that items that need to be encrypted
 					// are sent to sync target.
@@ -467,53 +460,100 @@ export default class BaseApplication {
 			'sync.interval': async () => {
 				if (this.hasGui()) reg.setupRecurrentSync();
 			},
+
+			'ai.enabled': async () => {
+				if (Setting.value('ai.enabled')) AiService.instance().applyFirstEnableDefault();
+				AiService.instance().invalidateProvider();
+				await this.applyEmbeddingIndexerState();
+			},
+
+			'ai.chat.providerType': async () => {
+				AiService.instance().invalidateProvider();
+			},
+
+			'ai.embedding.enabled': async () => {
+				await this.applyEmbeddingIndexerState();
+			},
 		};
 
 		sideEffects['timeFormat'] = sideEffects['dateFormat'];
 		sideEffects['locale'] = sideEffects['dateFormat'];
 		sideEffects['encryption.passwordCache'] = sideEffects['syncInfoCache'];
 		sideEffects['encryption.masterPassword'] = sideEffects['syncInfoCache'];
+		sideEffects['sync.maxConcurrentConnections'] = sideEffects['net.proxyEnabled'];
+		sideEffects['net.proxyTimeout'] = sideEffects['net.proxyEnabled'];
+		sideEffects['net.proxyUrl'] = sideEffects['net.proxyEnabled'];
+		sideEffects['ai.chat.baseUrl'] = sideEffects['ai.chat.providerType'];
+		sideEffects['ai.chat.apiKey'] = sideEffects['ai.chat.providerType'];
+		sideEffects['ai.chat.model'] = sideEffects['ai.chat.providerType'];
 
 		if (action) {
-			const effect = sideEffects[action.key];
+			const effect = sideEffects[action.key as keyof SideEffects];
 			if (effect) await effect();
 		} else {
 			for (const key in sideEffects) {
-				await sideEffects[key]();
+				await sideEffects[key as keyof SideEffects]();
 			}
 		}
 	}
 
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- store/next/action are middleware-shaped across cli/desktop/mobile with diverging reducer State and action unions; tightening forces per-app type variants
 	protected async generalMiddleware(store: any, next: any, action: any) {
 		// appLogger.debug('Reducer action', this.reducerActionToString(action));
 
+		const previousState = store.getState() as State;
 		const result = next(action);
+		const activeWindowChanged = previousState.windowId !== store.getState().windowId;
 		let refreshNotes = false;
-		let refreshFolders: boolean | string = false;
-		// let refreshTags = false;
+		let doRefreshFolders: boolean | string = false;
 		let refreshNotesUseSelectedNoteId = false;
 		let refreshNotesHash = '';
 
-		await reduxSharedMiddleware(store, next, action);
-		const newState = store.getState();
+		// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Mirrors the generalMiddleware variance above; reduxSharedMiddleware accepts the same union
+		await reduxSharedMiddleware(store, next, action, ((action: any) => { this.dispatch(action); }) as any);
+		const newState = store.getState() as State;
+		const activeNoteSourceChanged = action.type === 'NOTE_UPDATE_ONE' &&
+			previousState.windowId !== defaultWindowId &&
+			previousState.windowId === newState.windowId && (
+			previousState.notesParentType !== newState.notesParentType ||
+				previousState.selectedFolderId !== newState.selectedFolderId ||
+				previousState.selectedSmartFilterId !== newState.selectedSmartFilterId ||
+				previousState.selectedTagId !== newState.selectedTagId ||
+				previousState.selectedSearchId !== newState.selectedSearchId
+		);
+		if (activeNoteSourceChanged) {
+			Setting.setValue('activeFolderId', newState.selectedFolderId);
+			Setting.setValue('notesParent', serializeNotesParent(getNotesParent(newState)));
+			this.currentFolder_ = newState.selectedFolderId ? await Folder.load(newState.selectedFolderId) : null;
+			refreshNotes = true;
+			refreshNotesUseSelectedNoteId = true;
+		}
 
 		if (this.hasGui() && ['NOTE_UPDATE_ONE', 'NOTE_DELETE', 'FOLDER_UPDATE_ONE', 'FOLDER_DELETE'].indexOf(action.type) >= 0) {
-			if (!(await reg.syncTarget().syncStarted())) void reg.scheduleSync(30 * 1000, { syncSteps: ['update_remote', 'delete_remote'] });
+			if (!(await reg.syncTarget().syncStarted())) void reg.scheduleSync(reg.syncAsYouTypeInterval(), { syncSteps: Synchronizer.partialSyncSteps });
 			SearchEngine.instance().scheduleSyncTables();
 		}
 
 		// Don't add FOLDER_UPDATE_ALL as refreshFolders() is calling it too, which
 		// would cause the sidebar to refresh all the time.
 		if (this.hasGui() && ['FOLDER_UPDATE_ONE'].indexOf(action.type) >= 0) {
-			refreshFolders = true;
+			doRefreshFolders = true;
 		}
 
-		if (action.type == 'HISTORY_BACKWARD' || action.type == 'HISTORY_FORWARD') {
+		// If a note gets deleted to the trash or gets restored we refresh the folders so that the
+		// note count can be updated.
+		if (this.hasGui() && ['NOTE_UPDATE_ONE'].includes(action.type)) {
+			if (action.changedFields && action.changedFields.includes('deleted_time')) {
+				doRefreshFolders = true;
+			}
+		}
+
+		if (action.type === 'HISTORY_BACKWARD' || action.type === 'HISTORY_FORWARD') {
 			refreshNotes = true;
 			refreshNotesUseSelectedNoteId = true;
 		}
 
-		if (action.type == 'HISTORY_BACKWARD' || action.type == 'HISTORY_FORWARD' || action.type == 'FOLDER_SELECT' || action.type === 'FOLDER_DELETE' || action.type === 'FOLDER_AND_NOTE_SELECT' || (action.type === 'SEARCH_UPDATE' && newState.notesParentType === 'Folder')) {
+		if (action.type === 'HISTORY_BACKWARD' || action.type === 'HISTORY_FORWARD' || action.type === 'FOLDER_SELECT' || action.type === 'FOLDER_SELECT_ADD' || action.type === 'FOLDER_SELECT_REMOVE' || action.type === 'FOLDER_DELETE' || action.type === 'FOLDER_AND_NOTE_SELECT' || (action.type === 'SEARCH_UPDATE' && newState.notesParentType === 'Folder')) {
 			Setting.setValue('activeFolderId', newState.selectedFolderId);
 			this.currentFolder_ = newState.selectedFolderId ? await Folder.load(newState.selectedFolderId) : null;
 			refreshNotes = true;
@@ -524,25 +564,47 @@ export default class BaseApplication {
 			}
 		}
 
-		if (this.hasGui() && (action.type == 'NOTE_IS_INSERTING_NOTES' && !action.value)) {
+		if (['HISTORY_BACKWARD', 'HISTORY_FORWARD', 'FOLDER_SELECT', 'TAG_SELECT', 'SMART_FILTER_SELECT', 'FOLDER_DELETE', 'FOLDER_AND_NOTE_SELECT'].includes(action.type) || (action.type === 'SEARCH_UPDATE' && newState.notesParentType === 'Folder')) {
+			Setting.setValue('notesParent', serializeNotesParent(getNotesParent(newState)));
+		}
+
+		if (this.hasGui() && (action.type === 'NOTE_IS_INSERTING_NOTES' && !action.value)) {
 			refreshNotes = true;
 		}
 
-		if (this.hasGui() && ((action.type == 'SETTING_UPDATE_ONE' && action.key == 'uncompletedTodosOnTop') || action.type == 'SETTING_UPDATE_ALL')) {
+		if (this.hasGui() && ((action.type === 'SETTING_UPDATE_ONE' && action.key === 'uncompletedTodosOnTop') || action.type === 'SETTING_UPDATE_ALL')) {
 			refreshNotes = true;
 		}
 
-		if (this.hasGui() && ((action.type == 'SETTING_UPDATE_ONE' && action.key == 'showCompletedTodos') || action.type == 'SETTING_UPDATE_ALL')) {
+		if (this.hasGui() && ((action.type === 'SETTING_UPDATE_ONE' && action.key === 'showCompletedTodos') || action.type === 'SETTING_UPDATE_ALL')) {
 			refreshNotes = true;
 		}
 
-		if (this.hasGui() && ((action.type == 'SETTING_UPDATE_ONE' && action.key.indexOf('notes.sortOrder') === 0) || action.type == 'SETTING_UPDATE_ALL')) {
+		if (this.hasGui() && ((action.type === 'SETTING_UPDATE_ONE' && action.key.indexOf('notes.sortOrder') === 0) || action.type === 'SETTING_UPDATE_ALL')) {
 			refreshNotes = true;
 		}
 
-		if (action.type == 'SMART_FILTER_SELECT') {
+		if (action.type === 'SETTING_UPDATE_ONE' && action.key === 'locale') {
 			refreshNotes = true;
-			refreshNotesUseSelectedNoteId = true;
+			doRefreshFolders = 'now';
+		}
+
+		if (action.type === 'SMART_FILTER_SELECT') {
+			refreshNotes = true;
+			refreshNotesUseSelectedNoteId = shouldPreserveSelectedNoteOnSmartFilterSelect(newState, action.id);
+		}
+
+		// Switching windows can also change which note(s) and which note parent type is selected.
+		// Refreshing notes after switching windows helps ensure that the selected note/tags/other state
+		// is correct for the current window.
+		if (activeWindowChanged) {
+			Setting.setValue('activeFolderId', newState.selectedFolderId);
+			Setting.setValue('notesParent', serializeNotesParent(getNotesParent(newState)));
+			const currentFolder = newState.selectedFolderId ? await Folder.load(newState.selectedFolderId) : null;
+			if (store.getState().windowId !== newState.windowId) return result;
+			this.currentFolder_ = currentFolder;
+			refreshNotes = true;
+			refreshNotesUseSelectedNoteId = action.type === 'WINDOW_FOCUS';
 		}
 
 		// Should refresh the notes when:
@@ -553,11 +615,11 @@ export default class BaseApplication {
 			refreshNotes = true;
 		}
 
-		if (action.type == 'SEARCH_SELECT' || action.type === 'SEARCH_DELETE') {
+		if (action.type === 'SEARCH_SELECT' || action.type === 'SEARCH_DELETE') {
 			refreshNotes = true;
 		}
 
-		if (action.type == 'NOTE_TAG_REMOVE') {
+		if (action.type === 'NOTE_TAG_REMOVE') {
 			if (newState.notesParentType === 'Tag' && newState.selectedTagId === action.item.id) {
 				if (newState.notes.length === newState.selectedNoteIds.length) {
 					await this.refreshCurrentFolder();
@@ -577,23 +639,23 @@ export default class BaseApplication {
 				action.changedFields.includes('encryption_applied') ||
 				action.changedFields.includes('is_conflict')
 			) {
-				refreshFolders = true;
+				doRefreshFolders = true;
 			}
 		}
 
 		if (action.type === 'NOTE_DELETE') {
-			refreshFolders = true;
+			doRefreshFolders = true;
 		}
 
-		if (this.hasGui() && action.type == 'SETTING_UPDATE_ALL') {
-			refreshFolders = 'now';
+		if (this.hasGui() && action.type === 'SETTING_UPDATE_ALL') {
+			doRefreshFolders = 'now';
 		}
 
-		if (this.hasGui() && action.type == 'SETTING_UPDATE_ONE' && (
+		if (this.hasGui() && action.type === 'SETTING_UPDATE_ONE' && (
 			action.key.indexOf('folders.sortOrder') === 0 ||
-			action.key == 'showNoteCounts' ||
-			action.key == 'showCompletedTodos')) {
-			refreshFolders = 'now';
+			action.key === 'showNoteCounts' ||
+			action.key === 'showCompletedTodos')) {
+			doRefreshFolders = 'now';
 		}
 
 		if (this.hasGui() && action.type === 'SYNC_GOT_ENCRYPTED_ITEM') {
@@ -604,47 +666,67 @@ export default class BaseApplication {
 			void ResourceFetcher.instance().autoAddResources();
 		}
 
-		if (action.type == 'SETTING_UPDATE_ONE') {
+		if (action.type === 'SETTING_UPDATE_ONE') {
 			await this.applySettingsSideEffects(action);
-		} else if (action.type == 'SETTING_UPDATE_ALL') {
+		} else if (action.type === 'SETTING_UPDATE_ALL') {
 			await this.applySettingsSideEffects();
 		}
 
-		if (refreshFolders) {
-			if (refreshFolders === 'now') {
-				await FoldersScreenUtils.refreshFolders();
+		if (doRefreshFolders) {
+			if (doRefreshFolders === 'now') {
+				// eslint-disable-next-line @typescript-eslint/no-explicit-any -- refreshFolders dispatch parameter is parametrised over redux AnyAction subtypes; widening here matches the consumer
+				await refreshFolders((action: any) => this.dispatch(action), newState.selectedFolderId);
 			} else {
-				await FoldersScreenUtils.scheduleRefreshFolders();
+				// eslint-disable-next-line @typescript-eslint/no-explicit-any -- See refreshFolders above
+				await scheduleRefreshFolders((action: any) => this.dispatch(action), newState.selectedFolderId);
 			}
 		}
 		return result;
 	}
 
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Action is per-app union (cli/desktop/mobile have additional types); store.dispatch is Dispatch<AnyAction>
 	public dispatch(action: any) {
 		if (this.store()) return this.store().dispatch(action);
+		return undefined;
 	}
 
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Reducer is shared by app-cli/desktop/mobile with diverging State unions and per-app action shapes
 	public reducer(state: any = defaultState, action: any) {
 		return reducer(state, action);
 	}
 
 	public initRedux() {
+		// eslint-disable-next-line @typescript-eslint/no-explicit-any -- generalMiddlewareFn() returns a middleware that uses `any`-typed store/next/action; see generalMiddleware above
 		this.store_ = createStore(this.reducer, applyMiddleware(this.generalMiddlewareFn() as any));
 		setStore(this.store_);
+
+		this.store_.dispatch({
+			type: 'PROFILE_CONFIG_SET',
+			value: this.profileConfig_,
+		});
+
 		BaseModel.dispatch = this.store().dispatch;
-		FoldersScreenUtils.dispatch = this.store().dispatch;
-		// reg.dispatch = this.store().dispatch;
 		BaseSyncTarget.dispatch = this.store().dispatch;
+		NavService.dispatch = this.store().dispatch;
 		DecryptionWorker.instance().dispatch = this.store().dispatch;
 		ResourceFetcher.instance().dispatch = this.store().dispatch;
 		ShareService.instance().initialize(this.store(), EncryptionService.instance());
+
+		const cached = parseShareCache(Setting.value('sync.shareCache'));
+		const hasCachedShareData = cached.shares.length || Object.keys(cached.shareUsers).length || cached.shareInvitations.length;
+		if (hasCachedShareData) {
+			this.store().dispatch({
+				type: 'SHARE_CACHE_RESTORE',
+				shares: cached.shares,
+				shareUsers: cached.shareUsers,
+				shareInvitations: cached.shareInvitations,
+			});
+		}
 	}
 
 	public deinitRedux() {
 		this.store_ = null;
 		BaseModel.dispatch = function() {};
-		FoldersScreenUtils.dispatch = function() {};
-		// reg.dispatch = function() {};
 		BaseSyncTarget.dispatch = function() {};
 		DecryptionWorker.instance().dispatch = function() {};
 		ResourceFetcher.instance().dispatch = function() {};
@@ -657,62 +739,72 @@ export default class BaseApplication {
 
 		flagContent = flagContent.trim();
 
-		let flags = splitCommandString(flagContent);
-		flags.splice(0, 0, 'cmd');
-		flags.splice(0, 0, 'node');
+		const flagArgs: string[] = splitCommandString(flagContent);
+		flagArgs.splice(0, 0, 'cmd');
+		flagArgs.splice(0, 0, 'node');
 
-		flags = await this.handleStartFlags_(flags, false);
+		const flags = await this.handleStartFlags_(flagArgs, false);
 
 		return flags.matched;
 	}
 
-	public determineProfileDir(initArgs: any) {
-		let output = '';
-
-		if (initArgs.profileDir) {
-			output = initArgs.profileDir;
-		} else if (process && process.env && process.env.PORTABLE_EXECUTABLE_DIR) {
-			output = `${process.env.PORTABLE_EXECUTABLE_DIR}/JoplinProfile`;
-		} else {
-			output = `${os.homedir()}/.config/${Setting.value('appName')}`;
-		}
-
-		return toSystemSlashes(output, 'linux');
+	protected startRotatingLogMaintenance(profileDir: string) {
+		this.rotatingLogs = new RotatingLogs(profileDir);
+		const processLogs = async () => {
+			try {
+				await this.rotatingLogs.cleanActiveLogFile();
+				await this.rotatingLogs.deleteNonActiveLogFiles();
+			} catch (error) {
+				appLogger.error(error);
+			}
+		};
+		shim.setTimeout(() => { void processLogs(); }, 60000);
+		shim.setInterval(() => { void processLogs(); }, 24 * 60 * 60 * 1000);
 	}
 
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Per-app start() returns its own concrete shape (cli/desktop/mobile); narrowing forces a union across all consumers
 	public async start(argv: string[], options: StartOptions = null): Promise<any> {
 		options = {
 			keychainEnabled: true,
+			setupGlobalLogger: true,
 			...options,
 		};
 
+		const startTask = perfLogger.taskStart('BaseApplication/start');
 		const startFlags = await this.handleStartFlags_(argv);
 
 		argv = startFlags.argv;
 		let initArgs = startFlags.matched;
 		if (argv.length) this.showPromptString_ = false;
 
-		let appName = initArgs.env == 'dev' ? 'joplindev' : 'joplin';
-		if (Setting.value('appId').indexOf('-desktop') >= 0) appName += '-desktop';
+		let appName = options.appName;
+		if (!appName) {
+			appName = getAppName(Setting.value('appId').indexOf('-desktop') >= 0, initArgs.env === 'dev');
+		}
 		Setting.setConstant('appName', appName);
 
 		// https://immerjs.github.io/immer/docs/freezing
 		setAutoFreeze(initArgs.env === 'dev');
 
-		const profileDir = this.determineProfileDir(initArgs);
+		const altInstanceId = initArgs.altInstanceId || '';
+
+		const { rootProfileDir, homeDir } = determineProfileAndBaseDir(options.rootProfileDir ?? initArgs.profileDir, appName, altInstanceId);
+		const { profileDir, profileConfig, isSubProfile } = await initProfile(rootProfileDir);
+		this.profileConfig_ = profileConfig;
+
 		const resourceDirName = 'resources';
 		const resourceDir = `${profileDir}/${resourceDirName}`;
 		const tempDir = `${profileDir}/tmp`;
 		const cacheDir = `${profileDir}/cache`;
 
-		Setting.setConstant('env', initArgs.env);
-		Setting.setConstant('profileDir', profileDir);
+		Setting.setConstant('env', initArgs.env as Env);
 		Setting.setConstant('resourceDirName', resourceDirName);
 		Setting.setConstant('resourceDir', resourceDir);
 		Setting.setConstant('tempDir', tempDir);
 		Setting.setConstant('pluginDataDir', `${profileDir}/plugin-data`);
 		Setting.setConstant('cacheDir', cacheDir);
-		Setting.setConstant('pluginDir', `${profileDir}/plugins`);
+		Setting.setConstant('pluginDir', `${rootProfileDir}/plugins`);
+		Setting.setConstant('homeDir', homeDir);
 
 		SyncTargetRegistry.addClass(SyncTargetNone);
 		SyncTargetRegistry.addClass(SyncTargetFilesystem);
@@ -722,6 +814,7 @@ export default class BaseApplication {
 		SyncTargetRegistry.addClass(SyncTargetDropbox);
 		SyncTargetRegistry.addClass(SyncTargetAmazonS3);
 		SyncTargetRegistry.addClass(SyncTargetJoplinServer);
+		SyncTargetRegistry.addClass(SyncTargetJoplinServerSAML);
 		SyncTargetRegistry.addClass(SyncTargetJoplinCloud);
 
 		try {
@@ -741,20 +834,19 @@ export default class BaseApplication {
 		await shim.fsDriver().removeAllThatStartWith(profileDir, 'edit-');
 
 		const extraFlags = await this.readFlagsFromFile(`${profileDir}/flags.txt`);
-		initArgs = Object.assign(initArgs, extraFlags);
+		initArgs = { ...initArgs, ...extraFlags };
 
+		const globalLogger = Logger.globalLogger;
 
-
-
-		const globalLogger = new Logger();
-		globalLogger.addTarget(TargetType.File, { path: `${profileDir}/log.txt` });
-		if (Setting.value('appType') === 'desktop') {
-			globalLogger.addTarget(TargetType.Console);
+		if (options.setupGlobalLogger) {
+			globalLogger.addTarget(TargetType.File, { path: `${profileDir}/log.txt` });
+			if (Setting.value('appType') === 'desktop') {
+				globalLogger.addTarget(TargetType.Console);
+			}
+			globalLogger.setLevel(initArgs.logLevel);
 		}
-		globalLogger.setLevel(initArgs.logLevel);
-		Logger.initializeGlobalLogger(globalLogger);
 
-
+		PerformanceLogger.setLogger(globalLogger);
 
 		reg.setLogger(Logger.create('') as Logger);
 		// reg.dispatch = () => {};
@@ -763,6 +855,7 @@ export default class BaseApplication {
 
 
 		appLogger.info(`Profile directory: ${profileDir}`);
+		appLogger.info(`Root profile directory: ${rootProfileDir}`);
 
 		this.database_ = new JoplinDatabase(new DatabaseDriverNode());
 		this.database_.setLogExcludedQueryTypes(['SELECT']);
@@ -774,38 +867,65 @@ export default class BaseApplication {
 
 		reg.setDb(this.database_);
 		BaseModel.setDb(this.database_);
+		KvStore.instance().setDb(reg.db());
 
 		setRSA(RSA);
 
-		await loadKeychainServiceAndSettings(options.keychainEnabled ? KeychainServiceDriver : KeychainServiceDriverDummy);
+		await loadKeychainServiceAndSettings(
+			options.keychainEnabled ? [KeychainServiceDriverElectron, KeychainServiceDriverNode] : [],
+		);
 		await migrateMasterPassword();
+		await migratePpk();
 		await handleSyncStartupOperation();
 
 		appLogger.info(`Client ID: ${Setting.value('clientId')}`);
 
-		if (Setting.value('firstStart')) {
-			const locale = shim.detectAndSetLocale(Setting);
-			reg.logger().info(`First start: detected locale as ${locale}`);
+		BaseItem.syncShareCache = parseShareCache(Setting.value('sync.shareCache'));
 
-			Setting.skipDefaultMigrations();
+		if (initArgs?.isSafeMode) {
+			Setting.setValue('isSafeMode', true);
+		}
+
+		Setting.setValue('altInstanceId', altInstanceId);
+
+		const safeModeFlagFile = join(profileDir, safeModeFlagFilename);
+		if (await fs.pathExists(safeModeFlagFile) && fs.readFileSync(safeModeFlagFile, 'utf8') === 'true') {
+			appLogger.info(`Safe mode enabled because of file: ${safeModeFlagFile}`);
+			Setting.setValue('isSafeMode', true);
+			fs.removeSync(safeModeFlagFile);
+		}
+
+		if (Setting.value('firstStart')) {
+
+			// detectAndSetLocale sets the locale to the system default locale.
+			// Not calling it when a new profile is created ensures that the
+			// the language set by the user is not overridden by the system
+			// default language.
+			if (!Setting.value('isSubProfile')) {
+				const locale = shim.detectAndSetLocale(Setting);
+				reg.logger().info(`First start: detected locale as ${locale}`);
+			}
+			Setting.skipMigrations();
 
 			if (Setting.value('env') === 'dev') {
-				Setting.setValue('showTrayIcon', 0);
-				Setting.setValue('autoUpdateEnabled', 0);
+				Setting.setValue('showTrayIcon', false);
+				Setting.setValue('autoUpdateEnabled', false);
 				Setting.setValue('sync.interval', 3600);
 			}
 
-			Setting.setValue('firstStart', 0);
+			Setting.setValue('firstStart', false);
 		} else {
-			Setting.applyDefaultMigrations();
-			setLocale(Setting.value('locale'));
+			await Setting.applyMigrations();
 		}
+
+		setLocale(Setting.value('locale'));
 
 		if (Setting.value('env') === Env.Dev) {
 			// Setting.setValue('sync.10.path', 'https://api.joplincloud.com');
 			// Setting.setValue('sync.10.userContentPath', 'https://joplinusercontent.com');
 			Setting.setValue('sync.10.path', 'http://api.joplincloud.local:22300');
 			Setting.setValue('sync.10.userContentPath', 'http://joplinusercontent.local:22300');
+			Setting.setValue('sync.10.website', 'http://joplincloud.local:22300');
 		}
 
 		// For now always disable fuzzy search due to performance issues:
@@ -823,10 +943,12 @@ export default class BaseApplication {
 		}
 
 		if ('welcomeDisabled' in initArgs) Setting.setValue('welcome.enabled', !initArgs.welcomeDisabled);
+		if (isSubProfile) Setting.setValue('welcome.enabled', false);
 
 		if (!Setting.value('api.token')) {
 			void EncryptionService.instance()
 				.generateApiToken()
+			// eslint-disable-next-line promise/prefer-await-to-then -- Old code before rule was applied
 				.then((token: string) => {
 					Setting.setValue('api.token', token);
 				});
@@ -837,10 +959,10 @@ export default class BaseApplication {
 
 		BaseItem.revisionService_ = RevisionService.instance();
 
-		KvStore.instance().setDb(reg.db());
 
 		BaseItem.encryptionService_ = EncryptionService.instance();
 		BaseItem.shareService_ = ShareService.instance();
+		Resource.shareService_ = ShareService.instance();
 		DecryptionWorker.instance().setLogger(globalLogger);
 		DecryptionWorker.instance().setEncryptionService(EncryptionService.instance());
 		DecryptionWorker.instance().setKvStore(KvStore.instance());
@@ -864,8 +986,15 @@ export default class BaseApplication {
 		if (!currentFolder) currentFolder = await Folder.defaultFolder();
 		Setting.setValue('activeFolderId', currentFolder ? currentFolder.id : '');
 
+		if (currentFolder && !this.hasGui()) {
+			this.currentFolder_ = currentFolder;
+		}
+
+		await setupAutoDeletion();
+
 		await MigrationService.instance().run();
 
+		startTask.onEnd();
 		return argv;
 	}
 }

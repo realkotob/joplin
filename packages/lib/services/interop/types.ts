@@ -1,5 +1,7 @@
-import { _ } from '../../locale';
+import { FolderEntity } from '../database/types';
 import { PluginStates } from '../plugins/reducer';
+import { MasterKeyEntity } from '../e2ee/types';
+import { DecryptedNoteLockKey } from '../noteLock/NoteLockKey';
 
 export interface CustomImportContext {
 	sourcePath: string;
@@ -27,55 +29,15 @@ export enum ImportModuleOutputFormat {
 	Html = 'html',
 }
 
-// For historical reasons the import and export modules share the same
-// interface, except that some properties are used only for import
-// and others only for export.
-export interface Module {
-	// ---------------------------------------
-	// Shared properties
-	// ---------------------------------------
-
-	type: ModuleType;
-	format: string;
-	fileExtensions: string[];
-	description: string;
-	// path?: string;
-
-	// Only applies to single file exporters or importers
-	// It tells whether the format can package multiple notes into one file.
-	// For example JEX or ENEX can, but HTML cannot.
-	// Default: true.
-	isNoteArchive?: boolean;
-
-	// A custom module is one that was not hard-coded, that was created at runtime
-	// by a plugin for example. If `isCustom` is `true` if it is expected that all
-	// the event handlers below are defined (it's enforced by the plugin API).
-	isCustom?: boolean;
-
-	// ---------------------------------------
-	// Import-only properties
-	// ---------------------------------------
-
-	sources?: FileSystemItem[];
-	importerClass?: string;
-	outputFormat?: ImportModuleOutputFormat;
-	isDefault?: boolean;
-	fullLabel?: Function;
-
-	// Used only if `isCustom` is true
-	onExec?(context: any): Promise<any>;
-
-	// ---------------------------------------
-	// Export-only properties
-	// ---------------------------------------
-
-	target?: FileSystemItem;
-
-	// Used only if `isCustom` is true
-	onInit?(context: any): Promise<void>;
-	onProcessItem?(context: any, itemType: number, item: any): Promise<void>;
-	onProcessResource?(context: any, resource: any, filePath: string): Promise<void>;
-	onClose?(context: any): Promise<void>;
+export enum ExportModuleOutputFormat {
+	Enex = 'enex',
+	Html = 'html',
+	Jex = 'jex',
+	Markdown = 'md',
+	MarkdownFrontMatter = 'md_frontmatter',
+	Memory = 'memory',
+	Pdf = 'pdf',
+	Raw = 'raw',
 }
 
 export interface ImportOptions {
@@ -83,12 +45,33 @@ export interface ImportOptions {
 	format?: string;
 	// modulePath?: string;
 	destinationFolderId?: string;
-	destinationFolder?: any;
+	destinationFolder?: FolderEntity;
 	outputFormat?: ImportModuleOutputFormat;
+
+	// Only supported by some importers.
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Importer/Exporter signatures share this options bag; the export side passes ExportProgressState here. Narrowing would force a discriminated union across both directions
+	onProgress?: (progressState: any, progress?: any)=> void;
+	onError?: (error: Error)=> void;
+	domParser?: DOMParser;
+	xmlSerializer?: XMLSerializer;
+
+	defaultFolderTitle?: string;
+
+	// Called when a backup carries a note lock key. Return it decrypted to re-encrypt the imported
+	// locked notes for this profile, or null to import them unchanged.
+	onNoteLockKey?: (key: MasterKeyEntity)=> Promise<DecryptedNoteLockKey|null>;
 }
 
+export enum ExportProgressState {
+	QueuingItems,
+	Exporting,
+	Closing,
+}
+
+export type OnExportProgressCallback = (status: ExportProgressState, progress: number)=> void;
+
 export interface ExportOptions {
-	format?: string;
+	format?: ExportModuleOutputFormat;
 	path?: string;
 	sourceFolderIds?: string[];
 	sourceNoteIds?: string[];
@@ -98,6 +81,14 @@ export interface ExportOptions {
 	plugins?: PluginStates;
 	customCss?: string;
 	packIntoSingleFile?: boolean;
+	shouldEmbedOnlyImages?: boolean;
+	// The user chose to export without the locked notes, so they are left out without a warning.
+	skipLockedNotes?: boolean;
+	// Locked notes are left out with a warning unless this is set, so only an export the user confirmed writes them as
+	// plain text, and the export commands plugins can run do not.
+	decryptLockedNotes?: boolean;
+
+	onProgress?: OnExportProgressCallback;
 }
 
 export interface ImportExportResult {
@@ -117,30 +108,4 @@ export interface MdFrontMatterExport {
 	'updated'?: string;
 	'created'?: string;
 	'tags'?: string[];
-}
-
-function moduleFullLabel(moduleSource: FileSystemItem = null): string {
-	const format = this.format.split('_')[0];
-	const label = [`${format.toUpperCase()} - ${this.description}`];
-	if (moduleSource && this.sources.length > 1) {
-		label.push(`(${moduleSource === 'file' ? _('File') : _('Directory')})`);
-	}
-	return label.join(' ');
-}
-
-export function defaultImportExportModule(type: ModuleType): Module {
-	return {
-		type: type,
-		format: '',
-		fileExtensions: [],
-		sources: [],
-		description: '',
-		isNoteArchive: true,
-		importerClass: '',
-		outputFormat: ImportModuleOutputFormat.Markdown,
-		isDefault: false,
-		fullLabel: moduleFullLabel,
-		isCustom: false,
-		target: FileSystemItem.File,
-	};
 }

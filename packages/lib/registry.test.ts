@@ -1,24 +1,30 @@
-import Setting from './models/Setting';
+import BaseSyncTarget from './BaseSyncTarget';
+import Setting, { Env } from './models/Setting';
 import { reg } from './registry';
+import Synchronizer from './Synchronizer';
 
 const sync = {
 	start: jest.fn().mockReturnValue({}),
 };
 
-describe('Registry', function() {
+describe('registry', () => {
 	let originalSyncTarget: typeof reg.syncTarget;
 
 	beforeAll(() => {
-		Setting.setConstant('env', 'prod');
+		Setting.setConstant('env', Env.Prod);
 		originalSyncTarget = reg.syncTarget;
-		reg.syncTarget = () => ({
-			isAuthenticated: () => true,
-			synchronizer: () => sync,
-		});
+		reg.syncTarget = () => new class extends BaseSyncTarget {
+			public constructor() {
+				super(null);
+			};
+
+			public override isAuthenticated() { return Promise.resolve(true); }
+			public override synchronizer() { return Promise.resolve(sync as unknown as Synchronizer); }
+		};
 	});
 
 	afterAll(() => {
-		Setting.setConstant('env', 'dev');
+		Setting.setConstant('env', Env.Dev);
 		reg.syncTarget = originalSyncTarget;
 	});
 
@@ -49,6 +55,7 @@ describe('Registry', function() {
 
 		it('should sync if do wifi check is false', done => {
 			void reg.scheduleSync(1, null, false)
+			// eslint-disable-next-line promise/prefer-await-to-then -- Old code before rule was applied
 				.then(() =>{
 					expect(sync.start).toHaveBeenCalled();
 					done();

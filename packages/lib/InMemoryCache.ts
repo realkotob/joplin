@@ -10,7 +10,7 @@
 // scale.
 
 interface Record {
-	value: any;
+	value: unknown;
 	expiredTime: number;
 }
 
@@ -29,7 +29,7 @@ export default class Cache {
 	private expirableKeys_: ExpirableKeys = {};
 	private recordKeyHistory_: string[] = [];
 
-	constructor(maxRecords: number = 50) {
+	public constructor(maxRecords = 50) {
 		this.maxRecords_ = maxRecords;
 	}
 
@@ -55,14 +55,14 @@ export default class Cache {
 		}
 	}
 
-	public value(key: string, defaultValue: any = undefined): any {
+	public value(key: string, defaultValue: unknown = undefined): unknown {
 		this.checkExpiredRecords();
 		if (key in this.records_) return this.records_[key].value;
 
 		return defaultValue;
 	}
 
-	public setValue(key: string, value: any, ttl: number = 0) {
+	public setValue(key: string, value: unknown, ttl = 0) {
 		this.checkExpiredRecords();
 
 		this.records_[key] = {

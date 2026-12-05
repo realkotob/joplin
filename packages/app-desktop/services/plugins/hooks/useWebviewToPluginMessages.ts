@@ -1,43 +1,64 @@
 import PostMessageService, { MessageResponse, ResponderComponentType } from '@joplin/lib/services/PostMessageService';
-import { useEffect } from 'react';
+import { RefObject, useEffect } from 'react';
+import bridge from '../../bridge';
+import CommandService from '@joplin/lib/services/CommandService';
+import { MenuItemConstructorOptions } from 'electron';
+import { MenuTemplateItem } from '@joplin/lib/services/plugins/api/types';
 
-export default function(frameWindow: any, isReady: boolean, pluginId: string, viewId: string, postMessage: Function) {
+export default function(webviewRef: RefObject<HTMLIFrameElement>, isReady: boolean, pluginId: string, viewId: string, windowId: string, postMessage: (name: string, args?: unknown)=> void) {
 	useEffect(() => {
-		PostMessageService.instance().registerResponder(ResponderComponentType.UserWebview, viewId, (message: MessageResponse) => {
+		PostMessageService.instance().registerResponder(ResponderComponentType.UserWebview, viewId, windowId, (message: MessageResponse) => {
 			postMessage('postMessageService.response', { message });
 		});
 
 		return () => {
-			PostMessageService.instance().unregisterResponder(ResponderComponentType.UserWebview, viewId);
+			PostMessageService.instance().unregisterResponder(ResponderComponentType.UserWebview, viewId, windowId);
 		};
+		// eslint-disable-next-line @seiyab/react-hooks/exhaustive-deps -- Old code before rule was applied
 	}, [viewId]);
 
 	useEffect(() => {
-		if (!frameWindow) return () => {};
-
-		function onMessage_(event: any) {
-
-			if (!event.data || !event.data.target) {
+		function onMessage_(event: MessageEvent) {
+			if (!event.data || event.source !== webviewRef.current.contentWindow) {
 				return;
 			}
 
 			if (event.data.target === 'postMessageService.registerViewMessageHandler') {
-				PostMessageService.instance().registerViewMessageHandler(ResponderComponentType.UserWebview, viewId, (message: MessageResponse) => {
-					postMessage('postMessageService.plugin_message', { message });
-				});
+				PostMessageService.instance().registerViewMessageHandler(
+					ResponderComponentType.UserWebview,
+					viewId,
+					(message: MessageResponse) => {
+						postMessage('postMessageService.plugin_message', { message });
+					},
+				);
 			} else if (event.data.target === 'postMessageService.message') {
 				void PostMessageService.instance().postMessage({
 					pluginId,
 					viewId,
+					windowId,
 					...event.data.message,
 				});
+			} else if (event.data.target === 'webviewApi.menuPopupFromTemplate') {
+				const template = event.data.args as MenuTemplateItem[];
+				const finalTemplate = template.map((menuItem) => {
+					const output: MenuItemConstructorOptions = {
+						label: menuItem.label ?? '',
+						click: () => {
+							const args = menuItem.commandArgs ?? [];
+							void CommandService.instance().execute(menuItem.command, ...args);
+						},
+					};
+					return output;
+				});
+				bridge().menuPopupFromTemplate(finalTemplate);
 			}
 		}
 
-		frameWindow.addEventListener('message', onMessage_);
+		const containerWindow = (webviewRef.current.getRootNode() as Document).defaultView;
+		containerWindow.addEventListener('message', onMessage_);
 
 		return () => {
-			frameWindow.removeEventListener('message', onMessage_);
+			containerWindow.removeEventListener('message', onMessage_);
 		};
-	}, [frameWindow, isReady, pluginId, viewId]);
+	}, [webviewRef, isReady, pluginId, windowId, viewId, postMessage]);
 }

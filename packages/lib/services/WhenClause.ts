@@ -10,14 +10,14 @@ interface AdvancedExpression {
 	// __sub_1 || test3
 	compiledText: string;
 	// { __sub_1: "test1 && test2" }
-	subExpressions: any;
+	subExpressions: Record<string, string>;
 }
 
 function parseAdvancedExpression(advancedExpression: string): AdvancedExpression {
 	let subExpressionIndex = -1;
-	let subExpressions: string = '';
+	let subExpressions = '';
 	let currentSubExpressionKey = '';
-	const subContext: any = {};
+	const subContext: Record<string, string> = {};
 
 	let inBrackets = false;
 	for (let i = 0; i < advancedExpression.length; i++) {
@@ -60,15 +60,15 @@ export default class WhenClause {
 	private validate_: boolean;
 	private ruleCache_: Record<string, ContextKeyExpression> = {};
 
-	public constructor(expression: string, validate: boolean = true) {
+	public constructor(expression: string, validate = true) {
 		this.expression_ = parseAdvancedExpression(expression);
 		this.validate_ = validate;
 	}
 
-	private createContext(ctx: any): IContext {
+	private createContext(ctx: object): IContext {
 		return {
-			getValue: (key: string) => {
-				return ctx[key];
+			getValue: <T>(key: string) => {
+				return (ctx as Record<string, unknown>)[key] as T;
 			},
 		};
 	}
@@ -79,10 +79,10 @@ export default class WhenClause {
 		return this.ruleCache_[exp];
 	}
 
-	public evaluate(context: any): boolean {
+	public evaluate(context: object): boolean {
 		if (this.validate_) this.validate(context);
 
-		const subContext: any = {};
+		const subContext: Record<string, boolean> = {};
 
 		for (const k in this.expression_.subExpressions) {
 			const subExp = this.expression_.subExpressions[k];
@@ -93,7 +93,7 @@ export default class WhenClause {
 		return this.rules(this.expression_.compiledText).evaluate(this.createContext(fullContext));
 	}
 
-	public validate(context: any) {
+	public validate(context: object) {
 		const keys = this.rules(this.expression_.original.replace(/[()]/g, ' ')).keys();
 		for (const key of keys) {
 			if (!(key in context)) throw new Error(`No such key: ${key}`);

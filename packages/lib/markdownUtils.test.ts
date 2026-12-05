@@ -1,6 +1,6 @@
 import markdownUtils from './markdownUtils';
 
-describe('Should detect list items', () => {
+describe('markdownUtils', () => {
 	test('should detect `- lorem ipsum` as list item ', () => {
 		expect(markdownUtils.isListItem('- lorem ipsum')).toBe(true);
 	});
@@ -86,9 +86,8 @@ describe('Should detect list items', () => {
 	test('should NOT detect `1)` as empty list item ', () => {
 		expect(markdownUtils.isEmptyListItem('1)')).toBe(false);
 	});
-	// checbox list
+	// checkbox list
 	test('should NOT detect `+ [x]` as empty list item ', () => {
 		expect(markdownUtils.isEmptyListItem('+ [x]')).toBe(false);
 	});
-
 });

@@ -20,7 +20,9 @@ export interface LayoutItem {
 	resizableRight?: boolean;
 	resizableBottom?: boolean;
 	visible?: boolean;
-	context?: any;
+	context?: Record<string, unknown>;
+	// Absorbs remaining space in its container, regardless of position.
+	flexible?: boolean;
 }
 
 export const tempContainerPrefix = 'tempContainer-';

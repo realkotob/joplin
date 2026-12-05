@@ -1,14 +1,14 @@
 export default class FakeResponse {
 
-	public status: number = 200;
-	public body: any = null;
-	private headers_: any = {};
+	public status = 200;
+	public body: unknown = null;
+	private headers_: Record<string, string> = {};
 
-	public set(name: string, value: any) {
+	public set(name: string, value: string) {
 		this.headers_[name] = value;
 	}
 
-	public get(name: string): any {
+	public get(name: string): string {
 		return this.headers_[name];
 	}
 

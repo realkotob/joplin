@@ -5,14 +5,26 @@ import Router from '../../utils/Router';
 import { RouteType } from '../../utils/types';
 import { AppContext } from '../../utils/types';
 import * as fs from 'fs-extra';
-import { ErrorForbidden, ErrorMethodNotAllowed, ErrorNotFound, ErrorPayloadTooLarge, errorToPlainObject } from '../../utils/errors';
+import { ErrorBadRequest, ErrorForbidden, ErrorMethodNotAllowed, ErrorNotFound, ErrorPayloadTooLarge, errorToApiOutput, isUnexpectedError } from '../../utils/errors';
 import ItemModel, { ItemSaveOption, SaveFromRawContentItem } from '../../models/ItemModel';
-import { requestDeltaPagination, requestPagination } from '../../models/utils/pagination';
+import { requestPagination } from '../../models/utils/pagination';
 import { AclAction } from '../../models/BaseModel';
 import { safeRemove } from '../../utils/fileUtils';
 import { formatBytes, MB } from '../../utils/bytes';
+import { requestDeltaPagination } from '../../models/ChangeModel/ChangeModel';
+import { hasOwnProperty } from '@joplin/utils/object';
+import Logger from '@joplin/utils/Logger';
+import { uuidgen } from '@joplin/lib/uuid';
+
+const logger = Logger.create('api/items');
 
 const router = new Router(RouteType.Api);
+
+const itemErrorToApiOutput = (itemName: string, error: unknown) => {
+	const errorId = uuidgen();
+	if (isUnexpectedError(error)) logger.error(`Could not process item ${itemName}: Error ID ${errorId}:`, error);
+	return errorToApiOutput(error, errorId);
+};
 
 const batchMaxSize = 1 * MB;
 
@@ -26,18 +38,30 @@ export async function putItemContents(path: SubPath, ctx: AppContext, isBatch: b
 	let items: SaveFromRawContentItem[] = [];
 
 	if (isBatch) {
+		// Everything is checked before anything is allocated: a non-string body such as `{"length": 300000000}` would
+		// otherwise make Buffer.from() allocate gigabytes
+		const batchItems: unknown = bodyFields.items;
+		if (!Array.isArray(batchItems)) throw new ErrorBadRequest('"items" must be an array');
+
 		let totalSize = 0;
-		items = bodyFields.items.map((item: any) => {
-			totalSize += item.name.length + (item.body ? item.body.length : 0);
+		for (const item of batchItems as { name: unknown; body?: unknown }[]) {
+			if (!item || typeof item.name !== 'string') throw new ErrorBadRequest('Each item must have a "name" string');
+			if (item.body !== undefined && item.body !== null && typeof item.body !== 'string') throw new ErrorBadRequest('An item "body" must be a string');
+			// Counted in string length, as the client does when it builds the batch (ItemUploader), so that a batch of
+			// non-ASCII notes is not rejected. Now that bodies are known to be strings, a string allocates at most 3 bytes
+			// per character, and the request body as a whole is capped by formParse.
+			totalSize += item.name.length + (item.body ? (item.body as string).length : 0);
+			if (totalSize > batchMaxSize) throw new ErrorPayloadTooLarge(`Size of items is over the limit (${formatBytes(batchMaxSize)})`);
+		}
+
+		items = (batchItems as { name: string; body?: string }[]).map(item => {
 			return {
 				name: item.name,
 				body: item.body ? Buffer.from(item.body, 'utf8') : Buffer.alloc(0),
 			};
 		});
-
-		if (totalSize > batchMaxSize) throw new ErrorPayloadTooLarge(`Size of items (${formatBytes(totalSize)}) is over the limit (${formatBytes(batchMaxSize)})`);
 	} else {
-		const filePath = parsedBody?.files?.file ? parsedBody.files.file.path : null;
+		const filePath = parsedBody?.files?.file ? parsedBody.files.file.filepath : null;
 
 		try {
 			const buffer = filePath ? await fs.readFile(filePath) : Buffer.alloc(0);
@@ -48,9 +72,10 @@ export async function putItemContents(path: SubPath, ctx: AppContext, isBatch: b
 			// include the "share_id" field property so it doesn't need to be set via
 			// query parameter.
 			if (ctx.query['share_id']) {
-				saveOptions.shareId = ctx.query['share_id'];
-				await ctx.joplin.models.item().checkIfAllowed(ctx.joplin.owner, AclAction.Create, { jop_share_id: saveOptions.shareId });
+				saveOptions.shareId = ctx.query['share_id'] as string;
 			}
+
+			// await ctx.joplin.models.item().checkIfAllowed(ctx.joplin.owner, AclAction.Create, { jop_share_id: saveOptions.shareId });
 
 			items = [
 				{
@@ -65,11 +90,84 @@ export async function putItemContents(path: SubPath, ctx: AppContext, isBatch: b
 
 	const output = await ctx.joplin.models.item().saveFromRawContent(ctx.joplin.owner, items, saveOptions);
 	for (const [name] of Object.entries(output)) {
-		if (output[name].item) output[name].item = ctx.joplin.models.item().toApiOutput(output[name].item) as Item;
-		if (output[name].error) output[name].error = errorToPlainObject(output[name].error);
+		if (output[name].item) output[name].item = (await ctx.joplin.models.item().toApiOutput(output[name].item)) as Item;
+		if (output[name].error) output[name].error = itemErrorToApiOutput(name, output[name].error);
 	}
 
 	return output;
+}
+
+interface DelItemsResponse {
+	[itemName: string]: { error?: unknown };
+}
+
+export async function delItems(path: SubPath, ctx: AppContext, isBatch: boolean) {
+	const checkCanDelete = async (item: Item) => {
+		await ctx.joplin.models.item().checkIfAllowed(ctx.joplin.owner, AclAction.Delete, item);
+	};
+
+	const toDelete: Item[] = [];
+
+	const batchResponse: DelItemsResponse = Object.create(null);
+	if (isBatch) {
+		const parsedBody = await formParse(ctx.req);
+		const bodyFields = parsedBody.fields;
+
+		if (!Array.isArray(bodyFields.items)) throw new ErrorBadRequest('body.items must be an array');
+		for (const item of bodyFields.items) {
+			if (typeof item !== 'string') {
+				throw new ErrorBadRequest('array entry is not a string (in body.items)');
+			}
+		}
+		const batchMaxDeleteCount = 100;
+		if (bodyFields.items.length > batchMaxDeleteCount) {
+			throw new ErrorPayloadTooLarge(`Unable to delete more than ${batchMaxDeleteCount} items at a time`);
+		}
+
+		const loadedItems = await ctx.joplin.models.item().loadByNames(
+			ctx.joplin.owner.id, bodyFields.items,
+		);
+
+		for (const item of loadedItems) {
+			try {
+				await checkCanDelete(item);
+				toDelete.push(item);
+				batchResponse[item.name] = {};
+			} catch (error) {
+				batchResponse[item.name] = {
+					error: itemErrorToApiOutput(item.name, error),
+				};
+			}
+		}
+
+		for (const item of bodyFields.items) {
+			const wasLoaded: boolean = hasOwnProperty(batchResponse, item);
+			if (!wasLoaded) {
+				batchResponse[item] = {
+					error: itemErrorToApiOutput(item, new ErrorNotFound(`Not found: ${item}`)),
+				};
+			}
+		}
+	} else {
+		// An account can have access to several items with the same name, which the client sees as a single item, so
+		// they are all deleted, as in the batch case. Otherwise the remaining ones would come back on the client.
+		const items = await ctx.joplin.models.item().loadByNames(ctx.joplin.owner.id, [ctx.joplin.models.item().pathToName(path.id)]);
+		if (!items.length) throw new ErrorNotFound(`Not found: ${path.id}`);
+		for (const item of items) {
+			await checkCanDelete(item);
+			toDelete.push(item);
+		}
+	}
+
+	await ctx.joplin.models.item().deleteForUser(
+		ctx.joplin.owner.id,
+		toDelete,
+		// Even though item has already been fetched, a no-op can
+		// still happen if two users try to delete the item at the same time.
+		{ allowNoOp: true },
+	);
+
+	return isBatch ? batchResponse : null;
 }
 
 // Note about access control:
@@ -83,7 +181,7 @@ export async function putItemContents(path: SubPath, ctx: AppContext, isBatch: b
 //   within that folder. Except that they cannot delete the root folder if they
 //   are not the owner, so there's a check in this case.
 
-async function itemFromPath(userId: Uuid, itemModel: ItemModel, path: SubPath, mustExists: boolean = true): Promise<Item> {
+async function itemFromPath(userId: Uuid, itemModel: ItemModel, path: SubPath, mustExists = true): Promise<Item> {
 	const name = itemModel.pathToName(path.id);
 	const item = await itemModel.loadByName(userId, name);
 	if (mustExists && !item) throw new ErrorNotFound(`Not found: ${path.id}`);
@@ -104,9 +202,7 @@ router.del('api/items/:id', async (path: SubPath, ctx: AppContext) => {
 			if (ctx.joplin.env !== 'dev') throw new ErrorMethodNotAllowed('Deleting the root is not allowed');
 			await ctx.joplin.models.item().deleteAll(ctx.joplin.owner.id);
 		} else {
-			const item = await itemFromPath(ctx.joplin.owner.id, ctx.joplin.models.item(), path);
-			await ctx.joplin.models.item().checkIfAllowed(ctx.joplin.owner, AclAction.Delete, item);
-			await ctx.joplin.models.item().deleteForUser(ctx.joplin.owner.id, item);
+			await delItems(path, ctx, false);
 		}
 	} catch (error) {
 		if (error instanceof ErrorNotFound) {

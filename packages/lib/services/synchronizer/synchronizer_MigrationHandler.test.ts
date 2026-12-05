@@ -26,23 +26,23 @@ function lockHandler(): LockHandler {
 	return lockHandler_;
 }
 
-function migrationHandler(clientId: string = 'abcd'): MigrationHandler {
+function migrationHandler(clientId = 'abcd'): MigrationHandler {
 	if (migrationHandler_) return migrationHandler_;
 	migrationHandler_ = new MigrationHandler(fileApi(), db(), lockHandler(), LockClientType.Desktop, clientId);
 	return migrationHandler_;
 }
 
 interface MigrationTests {
-	[key: string]: Function;
+	[key: string]: ()=> Promise<void>;
 }
 
 const migrationTests: MigrationTests = {
 	2: async function() {
 		const items = (await fileApi().list('', { includeHidden: true })).items;
-		expect(items.filter((i: any) => i.path === '.resource' && i.isDir).length).toBe(1);
-		expect(items.filter((i: any) => i.path === 'locks' && i.isDir).length).toBe(1);
-		expect(items.filter((i: any) => i.path === 'temp' && i.isDir).length).toBe(1);
-		expect(items.filter((i: any) => i.path === 'info.json' && !i.isDir).length).toBe(1);
+		expect(items.filter(i => i.path === '.resource' && i.isDir).length).toBe(1);
+		expect(items.filter(i => i.path === 'locks' && i.isDir).length).toBe(1);
+		expect(items.filter(i => i.path === 'temp' && i.isDir).length).toBe(1);
+		expect(items.filter(i => i.path === 'info.json' && !i.isDir).length).toBe(1);
 
 		const versionForOldClients = await fileApi().get('.sync/version.txt');
 		expect(versionForOldClients).toBe('2');
@@ -50,10 +50,10 @@ const migrationTests: MigrationTests = {
 
 	3: async function() {
 		const items = (await fileApi().list('', { includeHidden: true })).items;
-		expect(items.filter((i: any) => i.path === '.resource' && i.isDir).length).toBe(1);
-		expect(items.filter((i: any) => i.path === 'locks' && i.isDir).length).toBe(1);
-		expect(items.filter((i: any) => i.path === 'temp' && i.isDir).length).toBe(1);
-		expect(items.filter((i: any) => i.path === 'info.json' && !i.isDir).length).toBe(1);
+		expect(items.filter(i => i.path === '.resource' && i.isDir).length).toBe(1);
+		expect(items.filter(i => i.path === 'locks' && i.isDir).length).toBe(1);
+		expect(items.filter(i => i.path === 'temp' && i.isDir).length).toBe(1);
+		expect(items.filter(i => i.path === 'info.json' && !i.isDir).length).toBe(1);
 
 		const versionForOldClients = await fileApi().get('.sync/version.txt');
 		expect(versionForOldClients).toBe('2');
@@ -141,11 +141,11 @@ async function testMigrationE2EE(migrationVersion: number, maxSyncVersion: numbe
 	await expectNotThrow(async () => await checkTestData(testData));
 }
 
-let previousSyncTargetName: string = '';
+let previousSyncTargetName = '';
 
-describe('MigrationHandler', function() {
+describe('synchronizer_MigrationHandler', () => {
 
-	beforeEach(async (done: Function) => {
+	beforeEach(async () => {
 		// Note that, for undocumented reasons, the timeout argument passed
 		// to `test()` (or `it()`) is ignored if it is higher than the
 		// global Jest timeout. So we need to set it globally.
@@ -163,20 +163,18 @@ describe('MigrationHandler', function() {
 		await setupDatabaseAndSynchronizer(1);
 		await setupDatabaseAndSynchronizer(2);
 		await switchClient(1);
-		done();
 	});
 
-	afterEach(async (done: Function) => {
+	afterEach(async () => {
 		setSyncTargetName(previousSyncTargetName);
-		done();
 	});
 
 	it('should init a new sync target', (async () => {
 		// Check that basic folders "locks" and "temp" are created for new sync targets.
 		await migrationHandler().upgrade(1);
 		const result = await fileApi().list();
-		expect(result.items.filter((i: any) => i.path === Dirnames.Locks).length).toBe(1);
-		expect(result.items.filter((i: any) => i.path === Dirnames.Temp).length).toBe(1);
+		expect(result.items.filter(i => i.path === Dirnames.Locks).length).toBe(1);
+		expect(result.items.filter(i => i.path === Dirnames.Temp).length).toBe(1);
 	}), specTimeout);
 
 	it('should not allow syncing if the sync target is out-dated', (async () => {

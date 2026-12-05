@@ -8,9 +8,13 @@
 // So we modify the code below to allow highlight() to return an object that tells how to render
 // the code.
 
-function plugin(markdownIt: any) {
-	// @ts-ignore: Keep the function signature as-is despite unusued arguments
-	markdownIt.renderer.rules.fence = function(tokens: any[], idx: number, options: any, env: any, slf: any) {
+import type * as MarkdownIt from 'markdown-it';
+import type Token = require('markdown-it/lib/token');
+import type Renderer = require('markdown-it/lib/renderer');
+
+function plugin(markdownIt: MarkdownIt) {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- options.highlight may return either a string or `{ wrapCode, html }` (non-standard return contract for fence rendering); see MdToHtml.render where highlight is defined
+	markdownIt.renderer.rules.fence = function(tokens: Token[], idx: number, options: any, _env: unknown, slf: Renderer) {
 		let token = tokens[idx],
 			info = token.info ? markdownIt.utils.unescapeAll(token.info).trim() : '',
 			langName = '',
@@ -51,7 +55,7 @@ function plugin(markdownIt: any) {
 				attrs: tmpAttrs,
 			};
 
-			return `<pre><code${slf.renderAttrs(tmpToken)}>${
+			return `<pre><code${slf.renderAttrs(tmpToken as Token)}>${
 				highlighted
 			}</code></pre>\n`;
 		}

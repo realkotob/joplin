@@ -1,39 +1,27 @@
 import InMemoryCache from './InMemoryCache';
+import defaultNoteStyle from './defaultNoteStyle';
 import noteStyle from './noteStyle';
-import { fileExtension } from './pathUtils';
+import { fileExtension } from '@joplin/utils/path';
 import setupLinkify from './MdToHtml/setupLinkify';
 import validateLinks from './MdToHtml/validateLinks';
-import { ItemIdToUrlHandler } from './utils';
-import { RenderResult, RenderResultPluginAsset } from './MarkupToHtml';
 import { Options as NoteStyleOptions } from './noteStyle';
+import { FsDriver, ItemIdToUrlHandler, MarkupRenderer, OptionsResourceModel, RenderOptions, RenderResult, RenderResultPluginAsset, RendererTheme, ResourceEntity, ResourceInfos } from './types';
+import hljs from './highlight';
+// Use a require() to support bundling on mobile:
+import MarkdownIt = require('markdown-it');
+import type Token = require('markdown-it/lib/token');
 
-const MarkdownIt = require('markdown-it');
+import { AllHtmlEntities as Entities } from 'html-entities';
+const htmlentities = new Entities().encode;
 const md5 = require('md5');
 
-export interface RenderOptions {
-	contentMaxWidth?: number;
-	bodyOnly?: boolean;
-	splitted?: boolean;
-	externalAssetsOnly?: boolean;
-	postMessageSyntax?: string;
-	highlightedKeywords?: string[];
-	codeTheme?: string;
-	theme?: any;
-	plugins?: Record<string, any>;
-	audioPlayerEnabled?: boolean;
-	videoPlayerEnabled?: boolean;
-	pdfViewerEnabled?: boolean;
-	codeHighlightCacheKey?: string;
-	plainResourceRendering?: boolean;
-	mapsToLine?: boolean;
-}
-
 interface RendererRule {
-	install(context: any, ruleOptions: any): any;
-	assets?(theme: any): any;
-	plugin?: any;
+	install?(context: PluginContext, ruleOptions: RuleOptions): unknown;
+	assets?(theme: RendererTheme): PluginAsset[];
+	plugin?: MarkdownIt.PluginWithOptions;
 	assetPath?: string;
 	assetPathIsAbsolute?: boolean;
+	pluginId?: string;
 }
 
 interface RendererRules {
@@ -41,8 +29,8 @@ interface RendererRules {
 }
 
 interface RendererPlugin {
-	module: any;
-	options?: any;
+	module: MarkdownIt.PluginWithOptions;
+	options?: Record<string, unknown>;
 }
 
 interface RendererPlugins {
@@ -51,6 +39,7 @@ interface RendererPlugins {
 
 // /!\/!\ Note: the order of rules is important!! /!\/!\
 const rules: RendererRules = {
+	frontmatter: require('./MdToHtml/rules/frontmatter').default,
 	fence: require('./MdToHtml/rules/fence').default,
 	sanitize_html: require('./MdToHtml/rules/sanitize_html').default,
 	image: require('./MdToHtml/rules/image').default,
@@ -62,12 +51,14 @@ const rules: RendererRules = {
 	highlight_keywords: require('./MdToHtml/rules/highlight_keywords').default,
 	code_inline: require('./MdToHtml/rules/code_inline').default,
 	fountain: require('./MdToHtml/rules/fountain').default,
+	abc: require('./MdToHtml/rules/abc').default,
 	mermaid: require('./MdToHtml/rules/mermaid').default,
+	externalEmbed: require('./MdToHtml/rules/externalEmbed').default,
 	source_map: require('./MdToHtml/rules/source_map').default,
+	tableHorizontallyScrollable: require('./MdToHtml/rules/tableHorizontallyScrollable').default,
 };
 
-const hljs = require('highlight.js');
-const uslug = require('uslug');
+const uslug = require('@joplin/fork-uslug');
 const markdownItAnchor = require('markdown-it-anchor');
 
 // The keys must match the corresponding entry in Setting.js
@@ -81,35 +72,41 @@ const plugins: RendererPlugins = {
 	emoji: { module: require('markdown-it-emoji') },
 	insert: { module: require('markdown-it-ins') },
 	multitable: { module: require('markdown-it-multimd-table'), options: { multiline: true, rowspan: true, headerless: true } },
-	toc: { module: require('markdown-it-toc-done-right'), options: { listType: 'ul', slugify: slugify } },
+	toc: { module: require('markdown-it-toc-done-right'), options: { listType: 'ul', slugify: slugify, uniqueSlugStartIndex: 2 } },
 	expand_tabs: { module: require('markdown-it-expand-tabs'), options: { tabWidth: 4 } },
 };
-const defaultNoteStyle = require('./defaultNoteStyle');
 
 function slugify(s: string): string {
 	return uslug(s);
 }
+
+const removeEmptyHeadingId = (token: Token, { title }: { title: string }) => {
+	if (title.trim()) return;
+	token.attrs = token.attrs.filter(([name]) => name !== 'id');
+};
 
 // Share across all instances of MdToHtml
 const inMemoryCache = new InMemoryCache(20);
 
 export interface ExtraRendererRule {
 	id: string;
-	module: any;
+	module: Omit<RendererRule, 'assetPath' | 'pluginId' | 'assetPathIsAbsolute'>;
 	assetPath: string;
+	pluginId: string;
 }
 
 export interface Options {
 	resourceBaseUrl?: string;
-	ResourceModel?: any;
-	pluginOptions?: any;
+	ResourceModel?: OptionsResourceModel;
+	pluginOptions?: Record<string, { enabled?: boolean } & Record<string, unknown>>;
 	tempDir?: string;
-	fsDriver?: any;
+	fsDriver?: FsDriver;
 	extraRendererRules?: ExtraRendererRule[];
 	customCss?: string;
 }
 
 interface PluginAsset {
+	source?: string;
 	mime?: string;
 	inline?: boolean;
 	name?: string;
@@ -117,7 +114,7 @@ interface PluginAsset {
 }
 
 // Types are a bit of a mess when it comes to plugin assets. Something
-// called "pluginAsset" in this class might refer to sublty different
+// called "pluginAsset" in this class might refer to subtly different
 // types. The logic should be cleaned up before types are added.
 interface PluginAssets {
 	[pluginName: string]: PluginAsset[];
@@ -125,32 +122,51 @@ interface PluginAssets {
 
 export interface Link {
 	href: string;
-	resource: any;
+	resource: ResourceEntity | null;
 	resourceReady: boolean;
 	resourceFullPath: string;
 }
 
 interface PluginContext {
-	css: any;
-	pluginAssets: any;
-	cache: any;
-	userData: any;
+	css: Record<string, string>;
+	pluginAssets: Record<string, PluginAsset[]>;
+	cache: InMemoryCache;
+	userData: Record<string, Record<string, unknown>>;
 	currentLinks: Link[];
+
+	// This must be set by the plugin to indicate whether the document contains markup that was
+	// processed by the plugin or not. Currently this information is then used to remove unnecessary
+	// plugin assets from the rendered document. This is particularly useful when exporting as HTML
+	// since it can reduce the size from several MB to a few KB.
+	pluginWasUsed: {
+		mermaid: boolean;
+		katex: boolean;
+		abc: boolean;
+	};
+}
+
+export enum LinkRenderingType {
+	// linkRenderingType = 1 is the regular rendering and clicking on it is handled via embedded JS (in onclick attribute)
+	JavaScriptHandler = 1,
+
+	// linkRenderingType = 2 gives a plain link with no JS. Caller needs to handle clicking on the link.
+	HrefHandler = 2,
 }
 
 export interface RuleOptions {
 	context: PluginContext;
-	theme: any;
+	theme: RendererTheme;
 	postMessageSyntax: string;
-	ResourceModel: any;
+	ResourceModel: OptionsResourceModel;
 	resourceBaseUrl: string;
-	resources: any; // resourceId: Resource
+	resources: ResourceInfos; // resourceId: Resource
 
 	// Used by checkboxes to specify how it should be rendered
 	checkboxRenderingType?: number;
+	checkboxDisabled?: boolean;
 
 	// Used by the keyword highlighting plugin (mobile only)
-	highlightedKeywords?: any[];
+	highlightedKeywords?: unknown[];
 
 	// Use by resource-rendering logic to signify that it should be rendered
 	// as a plain HTML string without any attached JavaScript. Used for example
@@ -162,33 +178,58 @@ export interface RuleOptions {
 	enableLongPress?: boolean;
 
 	// Use by `link_open` rule.
-	// linkRenderingType = 1 is the regular rendering and clicking on it is handled via embedded JS (in onclick attribute)
-	// linkRenderingType = 2 gives a plain link with no JS. Caller needs to handle clicking on the link.
-	linkRenderingType?: number;
+	linkRenderingType?: LinkRenderingType;
+
+	// A list of MIME types for which an edit button appears on tap/hover.
+	// Used by the image editor in the mobile app.
+	editPopupFiletypes?: string[];
+
+	// Should be the string representation a function that accepts two arguments:
+	// the target element to have the popup shown for and the id of the resource to edit.
+	createEditPopupSyntax?: string;
+	destroyEditPopupSyntax?: string;
 
 	audioPlayerEnabled: boolean;
 	videoPlayerEnabled: boolean;
 	pdfViewerEnabled: boolean;
-
+	useCustomPdfViewer: boolean;
+	noteId?: string;
+	vendorDir?: string;
 	itemIdToUrl?: ItemIdToUrlHandler;
+
+	// Passed to the HTML sanitizer: Allows file:// URLs with
+	// paths with the included prefixes.
+	allowedFilePrefixes?: string[];
+
+	platformName?: string;
+
+	showNoteLinkIcon?: boolean;
+
+	globalSettings?: RenderOptions['globalSettings'];
+
+	// Set by MdToHtml.render() when loading each plugin; takes the plugin's own
+	// settings key and returns the stored value.
+	settingValue?: (key: string)=> unknown;
+
+	mapsToLine?: boolean;
 }
 
-export default class MdToHtml {
+export default class MdToHtml implements MarkupRenderer {
 
 	private resourceBaseUrl_: string;
-	private ResourceModel_: any;
-	private contextCache_: any;
-	private fsDriver_: any;
+	private ResourceModel_: OptionsResourceModel;
+	private contextCache_: InMemoryCache;
+	private fsDriver_: FsDriver;
 
-	private cachedOutputs_: any = {};
+	private cachedOutputs_: Record<string, RenderResult> = {};
 	private lastCodeHighlightCacheKey_: string = null;
-	private cachedHighlightedCode_: any = {};
+	private cachedHighlightedCode_: Record<string, string> = {};
 
 	// Markdown-It plugin options (not Joplin plugin options)
-	private pluginOptions_: any = {};
+	private pluginOptions_: NonNullable<Options['pluginOptions']> = {};
 	private extraRendererRules_: RendererRules = {};
-	private allProcessedAssets_: any = {};
-	private customCss_: string = '';
+	private allProcessedAssets_: Record<string, RenderResult> = {};
+	private customCss_ = '';
 
 	public constructor(options: Options = null) {
 		if (!options) options = {};
@@ -214,7 +255,7 @@ export default class MdToHtml {
 
 		if (options.extraRendererRules) {
 			for (const rule of options.extraRendererRules) {
-				this.loadExtraRendererRule(rule.id, rule.assetPath, rule.module);
+				this.loadExtraRendererRule(rule.id, rule.assetPath, rule.module, rule.pluginId);
 			}
 		}
 
@@ -239,9 +280,7 @@ export default class MdToHtml {
 		if (name === 'link_close') name = 'mediaPlayers';
 
 		let o = this.pluginOptions_[name] ? this.pluginOptions_[name] : {};
-		o = Object.assign({
-			enabled: true,
-		}, o);
+		o = { enabled: true, ...o };
 
 		return o;
 	}
@@ -251,11 +290,13 @@ export default class MdToHtml {
 	}
 
 	// `module` is a file that has already been `required()`
-	public loadExtraRendererRule(id: string, assetPath: string, module: any) {
+	public loadExtraRendererRule(id: string, assetPath: string, module: ExtraRendererRule['module'], pluginId: string) {
 		if (this.extraRendererRules_[id]) throw new Error(`A renderer rule with this ID has already been loaded: ${id}`);
+
 		this.extraRendererRules_[id] = {
 			...module,
 			assetPath,
+			pluginId: pluginId,
 			assetPathIsAbsolute: true,
 		};
 	}
@@ -305,12 +346,14 @@ export default class MdToHtml {
 					const name = `${pluginName}/${asset.name}`;
 					const assetPath = rule?.assetPath ? `${rule.assetPath}/${asset.name}` : `pluginAssets/${name}`;
 
-					files.push(Object.assign({}, asset, {
+					files.push({
+						...asset,
+						source: asset.source,
 						name: name,
 						path: assetPath,
 						pathIsAbsolute: !!rule && !!rule.assetPathIsAbsolute,
 						mime: mime,
-					}));
+					});
 				}
 			}
 		}
@@ -324,12 +367,12 @@ export default class MdToHtml {
 
 	// This return all the assets for all the plugins. Since it is called
 	// on each render, the result is cached.
-	private allProcessedAssets(rules: RendererRules, theme: any, codeTheme: string) {
+	private allProcessedAssets(rules: RendererRules, theme: RendererTheme, codeTheme: string) {
 		const cacheKey: string = theme.cacheKey + codeTheme;
 
 		if (this.allProcessedAssets_[cacheKey]) return this.allProcessedAssets_[cacheKey];
 
-		const assets: any = {};
+		const assets: PluginAssets = {};
 		for (const key in rules) {
 			if (!this.pluginEnabled(key)) continue;
 			const rule = rules[key];
@@ -351,11 +394,12 @@ export default class MdToHtml {
 	}
 
 	// This is similar to allProcessedAssets() but used only by the Rich Text editor
-	public async allAssets(theme: any, noteStyleOptions: NoteStyleOptions = null) {
-		const assets: any = {};
-		for (const key in rules) {
+	public async allAssets(theme: RendererTheme, noteStyleOptions: NoteStyleOptions = null) {
+		const assets: PluginAssets = {};
+		const allRules = { ...rules, ...this.extraRendererRules_ };
+		for (const key in allRules) {
 			if (!this.pluginEnabled(key)) continue;
-			const rule = rules[key];
+			const rule = allRules[key];
 
 			if (rule.assets) {
 				assets[key] = rule.assets(theme);
@@ -369,6 +413,7 @@ export default class MdToHtml {
 		return output.pluginAssets;
 	}
 
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- output mutates the cssStrings property away (delete) which RenderResult does not allow
 	private async outputAssetsToExternalAssets_(output: any) {
 		for (const cssString of output.cssStrings) {
 			const filePath = await this.fsDriver().cacheCssToFile(cssString);
@@ -414,7 +459,7 @@ export default class MdToHtml {
 	}
 
 	// "theme" is the theme as returned by themeStyle()
-	public async render(body: string, theme: any = null, options: RenderOptions = null): Promise<RenderResult> {
+	public async render(body: string, theme: RendererTheme = null, options: RenderOptions = null): Promise<RenderResult> {
 
 		options = {
 			// In bodyOnly mode, the rendered Markdown is returned without the wrapper DIV
@@ -428,7 +473,7 @@ export default class MdToHtml {
 			postMessageSyntax: 'postMessage',
 			highlightedKeywords: [],
 			codeTheme: 'atom-one-light.css',
-			theme: Object.assign({}, defaultNoteStyle, theme),
+			theme: { ...defaultNoteStyle, ...theme },
 			plugins: {},
 
 			audioPlayerEnabled: this.pluginEnabled('audioPlayer'),
@@ -436,6 +481,7 @@ export default class MdToHtml {
 			pdfViewerEnabled: this.pluginEnabled('pdfViewer'),
 
 			contentMaxWidth: 0,
+			settingValue: (_pluginId: string, _key: string) => { throw new Error('settingValue is not implemented'); },
 			...options,
 		};
 
@@ -452,10 +498,11 @@ export default class MdToHtml {
 		const cachedOutput = this.cachedOutputs_[cacheKey];
 		if (cachedOutput) return cachedOutput;
 
-		const ruleOptions = Object.assign({}, options, {
+		const ruleOptions = {
+			...options,
 			resourceBaseUrl: this.resourceBaseUrl_,
 			ResourceModel: this.ResourceModel_,
-		});
+		};
 
 		const context: PluginContext = {
 			css: {},
@@ -463,6 +510,11 @@ export default class MdToHtml {
 			cache: this.contextCache_,
 			userData: {},
 			currentLinks: [],
+			pluginWasUsed: {
+				mermaid: false,
+				katex: false,
+				abc: false,
+			},
 		};
 
 		const markdownIt = new MarkdownIt({
@@ -470,13 +522,14 @@ export default class MdToHtml {
 			typographer: this.pluginEnabled('typographer'),
 			linkify: this.pluginEnabled('linkify'),
 			html: true,
-			highlight: (str: string, lang: string) => {
+			// eslint-disable-next-line @typescript-eslint/no-explicit-any -- markdown-it's highlight() type requires returning a string, but our impl returns { wrapCode, html } when rules.fence is enabled
+			highlight: (str: string, lang: string, _attrs: string): any => {
 				let outputCodeHtml = '';
 
 				// The strings includes the last \n that is part of the fence,
 				// so we remove it because we need the exact code in the source block
 				const trimmedStr = this.removeLastNewLine(str);
-				const sourceBlockHtml = `<pre class="joplin-source" data-joplin-language="${lang}" data-joplin-source-open="\`\`\`${lang}&#10;" data-joplin-source-close="&#10;\`\`\`">${markdownIt.utils.escapeHtml(trimmedStr)}</pre>`;
+				const sourceBlockHtml = `<pre class="joplin-source" hidden data-joplin-language="${htmlentities(lang)}" data-joplin-source-open="\`\`\`${htmlentities(lang)}&#10;" data-joplin-source-close="&#10;\`\`\`">${markdownIt.utils.escapeHtml(trimmedStr)}</pre>`;
 
 				if (this.shouldSkipHighlighting(trimmedStr, lang)) {
 					outputCodeHtml = markdownIt.utils.escapeHtml(trimmedStr);
@@ -486,7 +539,7 @@ export default class MdToHtml {
 
 						const cacheKey = md5(`${str}_${lang}`);
 
-						if (options.codeHighlightCacheKey && this.cachedHighlightedCode_[cacheKey]) {
+						if (options.codeHighlightCacheKey && cacheKey in this.cachedHighlightedCode_) {
 							hlCode = this.cachedHighlightedCode_[cacheKey];
 						} else {
 							if (lang && hljs.getLanguage(lang)) {
@@ -543,25 +596,40 @@ export default class MdToHtml {
 		// Using the `context` object, a plugin can define what additional assets they need (css, fonts, etc.) using context.pluginAssets.
 		// The calling application will need to handle loading these assets.
 
-		const allRules = Object.assign({}, rules, this.extraRendererRules_);
+		const allRules = { ...rules, ...this.extraRendererRules_ };
+
+		// eslint-disable-next-line @typescript-eslint/no-explicit-any -- plugin parameter may be a function or an ES-module wrapper containing `.default`; options shape varies per plugin
+		const loadPlugin = (plugin: any, options: any) => {
+			// Handle the case where we're bundling with webpack --
+			// some modules that are commonjs imports in nodejs
+			// act like ES6 imports.
+			if (typeof plugin !== 'function' && plugin.default) {
+				plugin = plugin.default;
+			}
+
+			markdownIt.use(plugin, options);
+		};
 
 		for (const key in allRules) {
 			if (!this.pluginEnabled(key)) continue;
 
 			const rule = allRules[key];
 
-			markdownIt.use(rule.plugin, {
+			loadPlugin(rule.plugin, {
 				context: context,
 				...ruleOptions,
 				...(ruleOptions.plugins[key] ? ruleOptions.plugins[key] : {}),
+				settingValue: (key: string) => {
+					return options.settingValue(rule.pluginId, key);
+				},
 			});
 		}
 
-		markdownIt.use(markdownItAnchor, { slugify: slugify });
+		loadPlugin(markdownItAnchor, { slugify: slugify, callback: removeEmptyHeadingId });
 
 		for (const key in plugins) {
 			if (this.pluginEnabled(key)) {
-				markdownIt.use(plugins[key].module, plugins[key].options);
+				loadPlugin(plugins[key].module, plugins[key].options);
 			}
 		}
 
@@ -572,10 +640,20 @@ export default class MdToHtml {
 		const renderedBody = markdownIt.render(body, context);
 
 		let cssStrings = noteStyle(options.theme, {
+			scrollbarSize: options.scrollbarSize,
+			baseFontFamily: options.baseFontFamily,
 			contentMaxWidth: options.contentMaxWidth,
 		});
 
-		let output = { ...this.allProcessedAssets(allRules, options.theme, options.codeTheme) };
+		let output: RenderResult = { ...this.allProcessedAssets(allRules, options.theme, options.codeTheme) };
+
+		output.pluginAssets = output.pluginAssets.filter(pa => {
+			if (!context.pluginWasUsed.mermaid && pa.source === 'mermaid') return false;
+			if (!context.pluginWasUsed.katex && pa.source === 'katex') return false;
+			if (!context.pluginWasUsed.abc && pa.source === 'abc') return false;
+			return true;
+		});
+
 		cssStrings = cssStrings.concat(output.cssStrings);
 
 		if (this.customCss_) cssStrings.push(this.customCss_);

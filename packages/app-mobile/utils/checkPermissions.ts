@@ -1,19 +1,36 @@
-const { Platform, PermissionsAndroid } = require('react-native');
+import Logger from '@joplin/utils/Logger';
 
-type rationale = {
+import { Platform, PermissionsAndroid, Permission } from 'react-native';
+const logger = Logger.create('checkPermissions');
+
+type Rationale = {
 	title: string;
 	message: string;
-	buttonPositive?: string;
+	buttonPositive: string;
 	buttonNegative?: string;
 	buttonNeutral?: string;
 };
 
-export default async (permissions: string, rationale?: rationale) => {
-	if (Platform.OS !== 'android') return true;
+interface Options {
+	rationale?: Rationale;
+	onRequestConfirmation?: ()=> Promise<boolean>;
+}
 
-	let result = await PermissionsAndroid.check(permissions);
-	if (result !== PermissionsAndroid.RESULTS.GRANTED) {
-		result = await PermissionsAndroid.request(permissions, rationale);
+export default async (permissions: Permission, { rationale, onRequestConfirmation }: Options = {}) => {
+	// On iOS, permissions are prompted for by the system, so here we assume it's granted.
+	if (Platform.OS !== 'android') return PermissionsAndroid.RESULTS.GRANTED;
+
+	const granted = await PermissionsAndroid.check(permissions);
+	logger.info('Checked permission:', granted);
+	if (granted) {
+		return PermissionsAndroid.RESULTS.GRANTED;
+	} else {
+		if (onRequestConfirmation && !await onRequestConfirmation()) {
+			return PermissionsAndroid.RESULTS.NEVER_ASK_AGAIN;
+		}
+
+		const result = await PermissionsAndroid.request(permissions, rationale);
+		logger.info('Requested permission:', result);
+		return result;
 	}
-	return result;
 };

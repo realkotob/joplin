@@ -3,28 +3,35 @@ import BaseItem from '../../models/BaseItem';
 import Note from '../../models/Note';
 import { expectNotThrow, expectThrow, setupDatabaseAndSynchronizer, switchClient } from '../../testing/test-utils';
 import time from '../../time';
-import ItemUploader, { ApiCallFunction } from './ItemUploader';
+import ItemUploader from './ItemUploader';
+import JoplinError from '../../JoplinError';
+import { ErrorCode } from '../../errors';
+import { ApiCallFunction } from './utils/types';
 
 interface ApiCall {
 	name: string;
-	args: any[];
+	args: unknown[];
 }
 
-function clearArray(a: any[]) {
+type MultiPutItem = { name: string; body: string };
+type MultiPutResult = { item: string | null; error: Error | null };
+type ItemBodyCallback = (item: MultiPutItem)=> MultiPutResult;
+
+function clearArray<T>(a: T[]) {
 	a.splice(0, a.length);
 }
 
 function newFakeApi(): FileApi {
-	return { supportsMultiPut: true } as any;
+	return { supportsMultiPut: true } as FileApi;
 }
 
-function newFakeApiCall(callRecorder: ApiCall[], itemBodyCallback: Function = null): ApiCallFunction {
-	const apiCall = async (callName: string, ...args: any[]): Promise<any> => {
+function newFakeApiCall(callRecorder: ApiCall[], itemBodyCallback: ItemBodyCallback = null): ApiCallFunction {
+	const apiCall = async (callName: string, ...args: unknown[]): Promise<unknown> => {
 		callRecorder.push({ name: callName, args });
 
 		if (callName === 'multiPut') {
-			const [batch] = args;
-			const output: any = { items: {} };
+			const [batch] = args as [MultiPutItem[]];
+			const output: { items: Record<string, MultiPutResult> } = { items: {} };
 			for (const item of batch) {
 				if (itemBodyCallback) {
 					output.items[item.name] = itemBodyCallback(item);
@@ -37,17 +44,17 @@ function newFakeApiCall(callRecorder: ApiCall[], itemBodyCallback: Function = nu
 			}
 			return output;
 		}
+		return undefined;
 	};
 	return apiCall;
 }
 
-describe('synchronizer/ItemUploader', function() {
+describe('synchronizer/ItemUploader', () => {
 
-	beforeEach(async (done) => {
+	beforeEach(async () => {
 		await setupDatabaseAndSynchronizer(1);
 		await setupDatabaseAndSynchronizer(2);
 		await switchClient(1);
-		done();
 	});
 
 	it('should batch uploads and use the cache afterwards', (async () => {
@@ -111,7 +118,7 @@ describe('synchronizer/ItemUploader', function() {
 		expect(callRecorder.length).toBe(0);
 
 		await time.msleep(1);
-		notes[1] = await Note.save({ title: '22' }),
+		notes[1] = await Note.save({ title: '22' });
 		await itemUploader.serializeAndUploadItem(Note, BaseItem.systemPath(notes[1]), notes[1]);
 		expect(callRecorder.length).toBe(1);
 	}));
@@ -133,8 +140,8 @@ describe('synchronizer/ItemUploader', function() {
 		// only one note.
 		await itemUploader.preUploadItems(notes);
 		expect(callRecorder.length).toBe(2);
-		expect(callRecorder[0].args[0].length).toBe(2);
-		expect(callRecorder[1].args[0].length).toBe(1);
+		expect((callRecorder[0].args[0] as MultiPutItem[]).length).toBe(2);
+		expect((callRecorder[1].args[0] as MultiPutItem[]).length).toBe(1);
 	}));
 
 	it('should rethrow error for items within the batch', (async () => {
@@ -147,7 +154,7 @@ describe('synchronizer/ItemUploader', function() {
 		];
 
 		// Simulates throwing an error on note 2
-		const itemBodyCallback = (item: any): any => {
+		const itemBodyCallback: ItemBodyCallback = item => {
 			if (item.name === BaseItem.systemPath(notes[1])) {
 				return { error: new Error('Could not save item'), item: null };
 			} else {
@@ -160,8 +167,34 @@ describe('synchronizer/ItemUploader', function() {
 		await itemUploader.preUploadItems(notes);
 
 		await expectNotThrow(async () => itemUploader.serializeAndUploadItem(Note, BaseItem.systemPath(notes[0]), notes[0]));
-		await expectThrow(async () => itemUploader.serializeAndUploadItem(Note, BaseItem.systemPath(notes[1]), notes[1]));
+		await expectThrow(async () => itemUploader.serializeAndUploadItem(Note, BaseItem.systemPath(notes[1]), notes[1]), null);
 		await expectNotThrow(async () => itemUploader.serializeAndUploadItem(Note, BaseItem.systemPath(notes[2]), notes[2]));
+	}));
+
+	it('should leave items that cannot be serialized out of the batch, and throw when they are uploaded', (async () => {
+		const callRecorder: ApiCall[] = [];
+		const itemUploader = new ItemUploader(newFakeApi(), newFakeApiCall(callRecorder));
+
+		const notes = [
+			await Note.save({ title: '1' }),
+			await Note.save({ title: '2' }),
+		];
+
+		const serializeForSync = Note.serializeForSync.bind(Note);
+		const spy = jest.spyOn(Note, 'serializeForSync').mockImplementation(async (item, confirmedIds) => {
+			if (item.id === notes[1].id) throw new JoplinError('Not confirmed', ErrorCode.PlaintextUploadNotConfirmed);
+			return serializeForSync(item, confirmedIds);
+		});
+
+		try {
+			await itemUploader.preUploadItems(notes);
+			expect(callRecorder.length).toBe(1);
+			expect((callRecorder[0].args[0] as MultiPutItem[]).map(it => it.name)).toEqual([BaseItem.systemPath(notes[0])]);
+
+			await expectThrow(async () => itemUploader.serializeAndUploadItem(Note, BaseItem.systemPath(notes[1]), notes[1]), ErrorCode.PlaintextUploadNotConfirmed);
+		} finally {
+			spy.mockRestore();
+		}
 	}));
 
 });

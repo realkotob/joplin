@@ -1,81 +1,173 @@
-// eslint-disable-next-line no-unused-vars
 import AsyncActionQueue from '@joplin/lib/AsyncActionQueue';
-import { ToolbarButtonInfo } from '@joplin/lib/services/commands/ToolbarButtonUtils';
-import { PluginStates } from '@joplin/lib/services/plugins/reducer';
+import { NoteEntity, TagEntity } from '@joplin/lib/services/database/types';
+import { ToolbarButtonInfo, ToolbarItem } from '@joplin/lib/services/commands/ToolbarButtonUtils';
+import { PluginHtmlContents, PluginStates } from '@joplin/lib/services/plugins/reducer';
 import { MarkupLanguage } from '@joplin/renderer';
-import { RenderResult, RenderResultPluginAsset } from '@joplin/renderer/MarkupToHtml';
-import { MarkupToHtmlOptions } from './useMarkupToHtml';
+import { RenderResult, RenderResultPluginAsset } from '@joplin/renderer/types';
+import { Dispatch } from 'redux';
+import { ProcessResultsRow } from '@joplin/lib/services/search/SearchEngine';
+import { DropHandler } from './useDropHandler';
+import { SearchMarkers } from './useSearchMarkers';
+import { ParseOptions } from '@joplin/lib/HtmlToMd';
+import { ScrollStrategy } from '@joplin/editor/CodeMirror/CodeMirrorControl';
+import { MarkupToHtmlOptions } from '../../hooks/useMarkupToHtml';
+import { ScrollbarSize } from '@joplin/lib/models/settings/builtInMetadata';
+import { RefObject, SetStateAction } from 'react';
+import * as React from 'react';
+import { ResourceEntity, ResourceLocalStateEntity } from '@joplin/lib/services/database/types';
+import { EditorCursorLocations } from '@joplin/lib/services/NotePositionService';
+import type { DecryptedNoteLockKey } from '@joplin/lib/services/noteLock/NoteLockKey';
+import { HighlightedWord, SearchEntry } from '@joplin/lib/reducer';
 
 export interface AllAssetsOptions {
 	contentMaxWidthTarget?: string;
+	themeId?: number;
+	whiteBackgroundNoteRendering?: boolean;
 }
 
 export interface ToolbarButtonInfos {
 	[key: string]: ToolbarButtonInfo;
 }
 
+export enum NoteBodyEditorType {
+	CodeMirror6 = 'CodeMirror6',
+	CodeMirror5 = 'CodeMirror5',
+	TinyMce = 'TinyMCE',
+	PlainText = 'PlainText',
+}
+
 export interface NoteEditorProps {
-	// style: any;
 	noteId: string;
 	themeId: number;
-	dispatch: Function;
+	dispatch: Dispatch;
 	selectedNoteIds: string[];
 	selectedFolderId: string;
-	notes: any[];
+	notes: NoteEntity[];
 	watchedNoteFiles: string[];
 	isProvisional: boolean;
-	editorNoteStatuses: any;
-	syncStarted: boolean;
-	bodyEditor: string;
-	folders: any[];
+	editorNoteStatuses: Record<string, string>;
 	notesParentType: string;
-	selectedNoteTags: any[];
-	lastEditorScrollPercents: any;
+	selectedNoteTags: TagEntity[];
 	selectedNoteHash: string;
-	searches: any[];
+	searches: SearchEntry[];
 	selectedSearchId: string;
 	customCss: string;
 	noteVisiblePanes: string[];
-	watchedResources: any;
-	highlightedWords: any[];
+	watchedResources: Record<string, unknown>;
+	highlightedWords: HighlightedWord[];
+	tabMovesFocus: boolean;
 	plugins: PluginStates;
-	toolbarButtonInfos: ToolbarButtonInfo[];
+	toolbarButtonInfos: ToolbarItem[];
 	setTagsToolbarButtonInfo: ToolbarButtonInfo;
-	richTextBannerDismissed: boolean;
 	contentMaxWidth: number;
+	scrollbarSize: ScrollbarSize;
+	viewerFontFamily: string;
 	isSafeMode: boolean;
+	useCustomPdfViewer: boolean;
+	shareCacheSetting: string;
+	syncUserId: string;
+	searchResults: ProcessResultsRow[];
+	pluginHtmlContents: PluginHtmlContents;
+	onTitleChange?: (title: string)=> void;
+	bodyEditor: NoteBodyEditorType;
+	conflictIsInView: boolean;
+	startupPluginsLoaded: boolean;
+	enableHtmlToMarkdownBanner: boolean;
+	showNoteLinkIcon: boolean;
+	whiteboardForceMarkdown: Record<string, boolean>;
+	noteLockSessionUnlocked: boolean;
+	noteLockEnabled: boolean;
+	hasNoteLockKey: boolean;
+	noteLockMigrationRunning: boolean;
+	editorNoteReloadTimeRequest: number;
 }
 
+export interface NoteBodyEditorRef {
+	content(): string|Promise<string>;
+	blurEditor?(): void;
+	goToConflict?(direction: 'previous'|'next'): void;
+	resetScroll(): void;
+	scrollTo(options: ScrollOptions): void;
+
+	supportsCommand(name: string): boolean|Promise<boolean>;
+	execCommand(command: CommandValue): Promise<void>;
+}
+
+export { MarkupToHtmlOptions };
+export type MarkupToHtmlHandler = (markupLanguage: MarkupLanguage, markup: string, options: MarkupToHtmlOptions)=> Promise<RenderResult>;
+export type HtmlToMarkdownHandler = (markupLanguage: number, html: string, originalCss: string, parseOptions?: ParseOptions)=> Promise<string>;
+export type OnCursorMotion = (event: EditorCursorLocations)=> void;
+
+export interface MessageEvent {
+	channel: string;
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Heterogeneous webview IPC args (resource shapes, command names, …); narrowing forces per-channel discriminated unions
+	args?: any[];
+}
+export type OnMessage = (event: MessageEvent)=> void;
+
 export interface NoteBodyEditorProps {
-	style: any;
-	ref: any;
+	style: React.CSSProperties;
 	themeId: number;
+
+	// When this is true it means the note must always be rendered using a white
+	// background theme. This applies to the Markdown editor note view, and to
+	// the RTE. It does not apply to other elements such as the toolbar, dialogs
+	// or the CodeMirror editor. This is used to correctly render HTML notes and
+	// avoid cases where black text is rendered over a dark background.
+	whiteBackgroundNoteRendering: boolean;
+
+	scrollbarSize: ScrollbarSize;
+
 	content: string;
 	contentKey: string;
 	contentMarkupLanguage: number;
 	contentOriginalCss: string;
+	editorNoteReloadTimeRequest: number;
+	initialCursorLocation: EditorCursorLocations;
 	onChange(event: OnChangeEvent): void;
-	onWillChange(event: any): void;
-	onMessage(event: any): void;
-	onScroll(event: any): void;
-	markupToHtml: (markupLanguage: MarkupLanguage, markup: string, options: MarkupToHtmlOptions)=> Promise<RenderResult>;
-	htmlToMarkdown: Function;
+	onWillChange(event: { changeId: number }): void;
+	onMessage: OnMessage;
+	onScroll(event: { percent: number }): void;
+	onCursorMotion: OnCursorMotion;
+	markupToHtml: MarkupToHtmlHandler;
+	htmlToMarkdown: HtmlToMarkdownHandler;
 	allAssets: (markupLanguage: MarkupLanguage, options: AllAssetsOptions)=> Promise<RenderResultPluginAsset[]>;
 	disabled: boolean;
-	dispatch: Function;
-	noteToolbar: any;
+	dispatch: Dispatch;
+	noteToolbar: React.ReactNode;
 	setLocalSearchResultCount(count: number): void;
-	searchMarkers: any;
+	setLocalSearch(search: string): void;
+	setShowLocalSearch(show: boolean): void;
+	useLocalSearch: boolean;
+	searchMarkers: SearchMarkers;
 	visiblePanes: string[];
 	keyboardMode: string;
+	tabMovesFocus: boolean;
+	enableTextPatterns: boolean;
 	resourceInfos: ResourceInfos;
+	resourceDirectory: string;
 	locale: string;
-	onDrop: Function;
-	noteToolbarButtonInfos: ToolbarButtonInfo[];
+	onDrop: DropHandler;
+	noteToolbarButtonInfos: ToolbarItem[];
 	plugins: PluginStates;
+	mathEnabled: boolean;
 	fontSize: number;
+	baseFontFamily: string;
 	contentMaxWidth: number;
 	isSafeMode: boolean;
+	noteId: string;
+	useCustomPdfViewer: boolean;
+	watchedNoteFiles: string[];
+	enableHtmlToMarkdownBanner: boolean;
+	showNoteLinkIcon: boolean;
+	conflictReloadCount?: number;
+	conflictIsInView?: boolean;
+	onConflictInstallFailed?: (failed: boolean)=> void;
+	onConflictMergeLoaded?: (remoteUpdatedTime: number)=> void;
+}
+
+export interface NoteBodyEditorPropsAndRef extends NoteBodyEditorProps {
+	ref: RefObject<NoteBodyEditorRef>;
 }
 
 export interface FormNote {
@@ -83,11 +175,21 @@ export interface FormNote {
 	title: string;
 	body: string;
 	parent_id: string;
+	share_id: string;
 	is_todo: number;
+	is_conflict?: number;
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Editor-specific content shape (e.g. TinyMCE retains the raw editor object here); per-editor type
 	bodyEditorContent?: any;
 	markup_language: number;
 	user_updated_time: number;
 	encryption_applied: number;
+	is_locked: number;
+	// The key captured when the locked note was decrypted; pending saves encrypt with it so they
+	// can complete even if the session locks before they run.
+	noteLockKey: DecryptedNoteLockKey|null;
+	// Proof for gated saves that the body is plaintext.
+	isDecrypted: boolean;
+	deleted_time: number;
 
 	hasChanged: boolean;
 
@@ -127,6 +229,8 @@ export function defaultFormNote(): FormNote {
 	return {
 		id: '',
 		parent_id: '',
+		share_id: '',
+		deleted_time: 0,
 		title: '',
 		body: '',
 		is_todo: 0,
@@ -138,12 +242,15 @@ export function defaultFormNote(): FormNote {
 		hasChanged: false,
 		user_updated_time: 0,
 		encryption_applied: 0,
+		is_locked: 0,
+		noteLockKey: null,
+		isDecrypted: false,
 	};
 }
 
 export interface ResourceInfo {
-	localState: any;
-	item: any;
+	localState: ResourceLocalStateEntity;
+	item: ResourceEntity;
 }
 
 export interface ResourceInfos {
@@ -158,22 +265,60 @@ export enum ScrollOptionTypes {
 
 export interface ScrollOptions {
 	type: ScrollOptionTypes;
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Heterogeneous value (line number for Percent, hash string for Hash); narrowing forces casts at every dispatch site
 	value: any;
 }
 
 export interface OnChangeEvent {
 	changeId: number;
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Editor body content; TinyMCE emits an editor object here, CodeMirror emits a string
 	content: any;
 }
 
 export interface EditorCommand {
 	name: string;
-	value: any;
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Editor commands are heterogeneous (string, drop-shape, scroll-shape, …); a tightening would require per-command discriminated unions
+	value?: any;
 }
 
 export interface CommandValue {
 	name: string;
-	args?: any; // Should be an array for CodeMirror or an object for TinyMCE
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Should be an array for CodeMirror or an object for TinyMCE; dispatched dynamically by name
+	args?: any;
 	ui?: boolean; // For TinyMCE only
-	value?: any; // For TinyMCE only
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- For TinyMCE only — heterogeneous per command
+	value?: any;
+}
+
+type DropCommandBase = {
+	pos: {
+		clientX: number;
+		clientY: number;
+	}|undefined;
+};
+
+export type DropCommandValue = ({
+	type: 'notes';
+	markdownTags: string[];
+}|{
+	type: 'files';
+	paths: string[];
+	createFileURL: boolean;
+}) & DropCommandBase;
+
+export interface ScrollToTextValue {
+	// Text should be plain text - it should not include Markdown characters as it needs to work
+	// with both TinyMCE and CodeMirror. To specific an element use the `element` property. For
+	// example to scroll to `## Scroll to this`, use `{ text: 'Scroll to this', element: 'h2' }`.
+	text: string;
+	element: 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'strong' | 'ul';
+	scrollStrategy?: ScrollStrategy;
+}
+
+export interface WindowCommandDependencies {
+	setShowLocalSearch: React.Dispatch<SetStateAction<boolean>>;
+	noteSearchBarRef: RefObject<HTMLInputElement>;
+	editorRef: RefObject<NoteBodyEditorRef>;
+	titleInputRef: RefObject<HTMLInputElement>;
+	containerRef: RefObject<HTMLDivElement|null>;
 }

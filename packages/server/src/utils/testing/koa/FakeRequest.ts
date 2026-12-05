@@ -1,8 +1,12 @@
+interface FakeNodeRequest {
+	method?: string;
+}
+
 export default class FakeRequest {
 
-	private req_: any;
+	private req_: FakeNodeRequest;
 
-	public constructor(nodeRequest: any) {
+	public constructor(nodeRequest: FakeNodeRequest) {
 		this.req_ = nodeRequest;
 	}
 

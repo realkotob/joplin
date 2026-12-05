@@ -1,8 +1,11 @@
-import Logger from '../../Logger';
+import Logger from '@joplin/utils/Logger';
 import shim from '../../shim';
 import { PluginManifest } from './utils/types';
 const md5 = require('md5');
-const compareVersions = require('compare-versions');
+import { compareVersions } from 'compare-versions';
+import isCompatible from './utils/isCompatible';
+import { isRepoManifestBlocked } from './utils/blockedVersions';
+import { AppType } from '../../models/Setting';
 
 const logger = Logger.create('RepositoryApi');
 
@@ -14,6 +17,16 @@ interface ReleaseAsset {
 interface Release {
 	upload_url: string;
 	assets: ReleaseAsset[];
+}
+
+export enum InstallMode {
+	Restricted,
+	Default,
+}
+
+export interface AppInfo {
+	version: string;
+	type: AppType;
 }
 
 const findWorkingGitHubUrl = async (defaultContentUrl: string): Promise<string> => {
@@ -30,7 +43,7 @@ const findWorkingGitHubUrl = async (defaultContentUrl: string): Promise<string> 
 	for (const mirrorUrl of mirrorUrls) {
 		try {
 			// We try to fetch .gitignore, which is smaller than the whole manifest
-			await fetch(`${mirrorUrl}/.gitignore`);
+			await shim.fetch(`${mirrorUrl}/.gitignore`);
 		} catch (error) {
 			logger.info(`findWorkingMirror: Could not connect to ${mirrorUrl}:`, error);
 			continue;
@@ -57,28 +70,54 @@ export default class RepositoryApi {
 	// Later on, other repo types could be supported.
 	private baseUrl_: string;
 	private tempDir_: string;
+	private readonly installMode_: InstallMode;
+	private readonly appType_: AppType;
+	private readonly appVersion_: string;
 	private release_: Release = null;
 	private manifests_: PluginManifest[] = null;
 	private githubApiUrl_: string;
 	private contentBaseUrl_: string;
-	private isUsingDefaultContentUrl_: boolean = true;
+	private isUsingDefaultContentUrl_ = true;
+	private lastInitializedTime_ = 0;
 
-	public constructor(baseUrl: string, tempDir: string) {
+	public constructor(baseUrl: string, tempDir: string, appInfo: AppInfo, installMode: InstallMode) {
+		this.installMode_ = installMode;
+		this.appType_ = appInfo.type;
+		this.appVersion_ = appInfo.version;
 		this.baseUrl_ = baseUrl;
 		this.tempDir_ = tempDir;
 	}
 
+	public static ofDefaultJoplinRepo(tempDirPath: string, appInfo: AppInfo, installMode: InstallMode) {
+		return new RepositoryApi('https://github.com/joplin/plugins', tempDirPath, appInfo, installMode);
+	}
+
 	public async initialize() {
+		await this.initializeManifestsOnly();
+		await this.loadRelease();
+
+		this.lastInitializedTime_ = Date.now();
+	}
+
+	// Skips the GitHub release API call, which is rate-limited and only needed to download plugins
+	public async initializeManifestsOnly() {
 		// https://github.com/joplin/plugins
 		// https://api.github.com/repos/joplin/plugins/releases
 		this.githubApiUrl_ = this.baseUrl_.replace(/^(https:\/\/)(github\.com\/)(.*)$/, '$1api.$2repos/$3');
-		const defaultContentBaseUrl = `${this.baseUrl_.replace(/github\.com/, 'raw.githubusercontent.com')}/master`;
-		this.contentBaseUrl_ = await findWorkingGitHubUrl(defaultContentBaseUrl);
+		const defaultContentBaseUrl = this.isLocalRepo ? this.baseUrl_ : `${this.baseUrl_.replace(/github\.com/, 'raw.githubusercontent.com')}/master`;
 
+		const canUseMirrors = this.installMode_ === InstallMode.Default && !this.isLocalRepo;
+		this.contentBaseUrl_ = canUseMirrors ? await findWorkingGitHubUrl(defaultContentBaseUrl) : defaultContentBaseUrl;
 		this.isUsingDefaultContentUrl_ = this.contentBaseUrl_ === defaultContentBaseUrl;
 
 		await this.loadManifests();
-		await this.loadRelease();
+	}
+
+	public async reinitialize() {
+		// Refresh at most once per minute
+		if (Date.now() - this.lastInitializedTime_ > 5 * 60000) {
+			await this.initialize();
+		}
 	}
 
 	private async loadManifests() {
@@ -121,7 +160,7 @@ export default class RepositoryApi {
 		if (this.isLocalRepo) return;
 
 		try {
-			const response = await fetch(`${this.githubApiUrl}/releases`);
+			const response = await shim.fetch(`${this.githubApiUrl}/releases`);
 			const releases = await response.json();
 			if (!releases.length) throw new Error('No release was found');
 			this.release_ = releases[0];
@@ -135,7 +174,8 @@ export default class RepositoryApi {
 	}
 
 	private assetFileUrl(pluginId: string): string {
-		if (this.release_) {
+		// On web, downloading from a release is blocked by CORS.
+		if (this.release_ && shim.mobilePlatform() !== 'web') {
 			const asset = this.release_.assets.find(asset => {
 				const s = asset.name.split('@');
 				s.pop();
@@ -165,6 +205,10 @@ export default class RepositoryApi {
 		}
 	}
 
+	private isBlockedByInstallMode(manifest: PluginManifest) {
+		return this.installMode_ === InstallMode.Restricted && manifest._recommended !== true;
+	}
+
 	public async search(query: string): Promise<PluginManifest[]> {
 		query = query.toLowerCase().trim();
 
@@ -172,8 +216,12 @@ export default class RepositoryApi {
 		const output: PluginManifest[] = [];
 
 		for (const manifest of manifests) {
-			for (const field of ['name', 'description']) {
-				const v = (manifest as any)[field];
+			if (this.isBlockedByInstallMode(manifest)) {
+				continue;
+			}
+
+			for (const field of ['name', 'description'] as const) {
+				const v = manifest[field];
 				if (!v) continue;
 
 				if (v.toLowerCase().indexOf(query) >= 0) {
@@ -182,6 +230,16 @@ export default class RepositoryApi {
 				}
 			}
 		}
+
+		output.sort((m1, m2) => {
+			const m1Compatible = isCompatible(this.appVersion_, this.appType_, m1);
+			const m2Compatible = isCompatible(this.appVersion_, this.appType_, m2);
+			if (m1Compatible && !m2Compatible) return -1;
+			if (!m1Compatible && m2Compatible) return 1;
+			if (m1._recommended && !m2._recommended) return -1;
+			if (!m1._recommended && m2._recommended) return +1;
+			return m1.name.toLowerCase() < m2.name.toLowerCase() ? -1 : +1;
+		});
 
 		return output;
 	}
@@ -192,6 +250,8 @@ export default class RepositoryApi {
 		const manifests = await this.manifests();
 		const manifest = manifests.find(m => m.id === pluginId);
 		if (!manifest) throw new Error(`No manifest for plugin ID "${pluginId}"`);
+		if (this.isBlockedByInstallMode(manifest)) throw new Error(`Plugin is blocked by intstallation policy. ID "${pluginId}"`);
+		if (isRepoManifestBlocked(manifest)) throw new Error(`This version of the plugin has been blocked: ${pluginId}@${manifest.version}`);
 
 		const fileUrl = this.assetFileUrl(manifest.id); // this.repoFileUrl(`plugins/${manifest.id}/plugin.jpl`);
 		const hash = md5(Date.now() + Math.random());
@@ -229,7 +289,9 @@ export default class RepositoryApi {
 	public async pluginCanBeUpdated(pluginId: string, installedVersion: string): Promise<boolean> {
 		const manifest = (await this.manifests()).find(m => m.id === pluginId);
 		if (!manifest) return false;
-		return compareVersions(installedVersion, manifest.version) < 0;
+
+		const supportsCurrentAppVersion = compareVersions(installedVersion, manifest.version) < 0 && isCompatible(this.appVersion_, this.appType_, manifest);
+		return supportsCurrentAppVersion && !this.isBlockedByInstallMode(manifest) && !isRepoManifestBlocked(manifest);
 	}
 
 }

@@ -1,14 +1,15 @@
 import { Props, Value } from '../ToggleEditorsButton';
-const { buildStyle } = require('@joplin/lib/theme');
+import { buildStyle } from '@joplin/lib/theme';
+import { CSSProperties } from 'react';
 
 export default function styles(props: Props) {
-	return buildStyle(['ToggleEditorsButton', props.value], props.themeId, (theme: any) => {
+	return buildStyle(['ToggleEditorsButton', props.value], props.themeId, theme => {
 		const iconSize = 15;
 		const mdIconWidth = iconSize * 1.25;
 		const buttonHeight = theme.toolbarHeight - 7;
 		const mdIconPadding = Math.round((buttonHeight - iconSize) / 2) + 3;
 
-		const innerButton: any = {
+		const innerButton: CSSProperties = {
 			borderStyle: 'solid',
 			borderColor: theme.color3,
 			borderWidth: 1,
@@ -19,7 +20,7 @@ export default function styles(props: Props) {
 			justifyContent: 'center',
 		};
 
-		const output: any = {
+		const output: Record<string, CSSProperties> = {
 			button: {
 				border: 'none',
 				padding: 0,

@@ -3,13 +3,14 @@ import { _ } from '../../locale';
 import BaseItem, { EncryptedItemsStats } from '../../models/BaseItem';
 import useAsyncEffect, { AsyncEffectEvent } from '../../hooks/useAsyncEffect';
 import { MasterKeyEntity } from '../../services/e2ee/types';
-// import time from '../../time';
-import { findMasterKeyPassword, getMasterPasswordStatus, masterPasswordIsValid, MasterPasswordStatus } from '../../services/e2ee/utils';
+import { findMasterKeyPassword, getMasterPasswordStatus, isKnownEncryptionMethod, loadMasterKeysFromSettings, masterPasswordIsValid, MasterPasswordStatus } from '../../services/e2ee/utils';
 import EncryptionService from '../../services/e2ee/EncryptionService';
 import { masterKeyEnabled, setMasterKeyEnabled } from '../../services/synchronizer/syncInfoUtils';
 import MasterKey from '../../models/MasterKey';
 import { reg } from '../../registry';
 import Setting from '../../models/Setting';
+import { MessageBoxType } from '../../shim';
+import DecryptionWorker from '../../services/DecryptionWorker';
 const { useCallback, useEffect, useState } = shim.react();
 
 type PasswordChecks = Record<string, boolean>;
@@ -62,13 +63,13 @@ export const enableEncryptionConfirmationMessages = (_masterKey: MasterKeyEntity
 };
 
 export const reencryptData = async () => {
-	const ok = confirm(_('Please confirm that you would like to re-encrypt your complete database.'));
+	const ok = await shim.showConfirmationDialog(_('Please confirm that you would like to re-encrypt your complete database.'));
 	if (!ok) return;
 
 	await BaseItem.forceSyncAll();
 	void reg.waitForSyncFinishedThenSync();
 	Setting.setValue('encryption.shouldReencrypt', Setting.SHOULD_REENCRYPT_NO);
-	alert(_('Your data is going to be re-encrypted and synced again.'));
+	await shim.showMessageBox(_('Your data is going to be re-encrypted and synced again.'), { type: MessageBoxType.Info });
 };
 
 export const dontReencryptData = () => {
@@ -117,8 +118,21 @@ export const useInputMasterPassword = (masterKeys: MasterKeyEntity[], activeMast
 
 		if (!(await masterPasswordIsValid(inputMasterPassword, masterKeys.find(mk => mk.id === activeMasterKeyId)))) {
 			alert('Password is invalid. Please try again.');
+		} else {
+			try {
+				for (const mk of masterKeys) {
+					EncryptionService.instance().unloadMasterKey(mk);
+				}
+				await loadMasterKeysFromSettings(EncryptionService.instance());
+				await DecryptionWorker.instance().clearDisabledItems();
+				void DecryptionWorker.instance().scheduleStart();
+			} catch (error) {
+				reg.logger().error('Failed to reload master keys after password change:', error);
+				await loadMasterKeysFromSettings(EncryptionService.instance());
+			}
 		}
-	}, [inputMasterPassword]);
+		// eslint-disable-next-line @seiyab/react-hooks/exhaustive-deps -- Old code before rule was applied
+	}, [inputMasterPassword, masterKeys, activeMasterKeyId]);
 
 	const onMasterPasswordChange = useCallback((password: string) => {
 		setInputMasterPassword(password);
@@ -160,15 +174,19 @@ export const usePasswordChecker = (masterKeys: MasterKeyEntity[], activeMasterKe
 		const newPasswordChecks: PasswordChecks = {};
 		const newMasterPasswordKeys: PasswordChecks = {};
 
+		const masterPasswordOk = masterPassword ? await masterPasswordIsValid(masterPassword, masterKeys.find(mk => mk.id === activeMasterKeyId)) : true;
+		newPasswordChecks['master'] = masterPasswordOk;
+
 		for (let i = 0; i < masterKeys.length; i++) {
 			const mk = masterKeys[i];
 			const password = await findMasterKeyPassword(EncryptionService.instance(), mk, passwords);
 			const ok = password ? await EncryptionService.instance().checkMasterKeyPassword(mk, password) : false;
 			newPasswordChecks[mk.id] = ok;
-			newMasterPasswordKeys[mk.id] = password === masterPassword;
-		}
 
-		newPasswordChecks['master'] = masterPassword ? await masterPasswordIsValid(masterPassword, masterKeys.find(mk => mk.id === activeMasterKeyId)) : true;
+			// Even if the password matches the master password, it isn't a master password key if the
+			// master password can't decrypt this key.
+			newMasterPasswordKeys[mk.id] = password === masterPassword && (ok || !masterPasswordOk);
+		}
 
 		if (event.cancelled) return;
 
@@ -182,8 +200,10 @@ export const usePasswordChecker = (masterKeys: MasterKeyEntity[], activeMasterKe
 			return newMasterPasswordKeys;
 		});
 
-		setMasterPasswordStatus(await getMasterPasswordStatus(masterPassword));
-	}, [masterKeys, masterPassword]);
+		const newMasterPasswordStatus = await getMasterPasswordStatus(masterPassword);
+		if (event.cancelled) return;
+		setMasterPasswordStatus(newMasterPasswordStatus);
+	}, [masterKeys, masterPassword, passwords]);
 
 	return { passwordChecks, masterPasswordKeys, masterPasswordStatus };
 };
@@ -193,9 +213,27 @@ export const useNeedMasterPassword = (passwordChecks: PasswordChecks, masterKeys
 		const mk = masterKeys.find(mk => mk.id === mkId);
 		if (!mk) continue;
 		if (!masterKeyEnabled(mk)) continue;
-		if (!valid) return true;
+		if (!valid && isKnownEncryptionMethod(mk.encryption_method)) return true;
 	}
 	return false;
+};
+
+const useHasUnknownEncryptionMethodKeys = (masterKeys: MasterKeyEntity[]) => {
+	for (const mk of masterKeys) {
+		if (mk && masterKeyEnabled(mk) && !isKnownEncryptionMethod(mk.encryption_method)) {
+			return true;
+		}
+	}
+	return false;
+};
+
+export const useHasUnknownEncryptionMethodKeysMessage = (masterKeys: MasterKeyEntity[]) => {
+	const hasUnknownEncryptionMethodKeys = useHasUnknownEncryptionMethodKeys(masterKeys);
+	if (!hasUnknownEncryptionMethodKeys) return '';
+	return [
+		_('One or more encryption keys are stored in an unknown format.'),
+		_('These keys were most likely created by a newer version of Joplin. Please check that Joplin has been updated to the latest version.'),
+	].join('\n\n');
 };
 
 export const determineKeyPassword = (masterKeyId: string, masterPasswordKeys: PasswordChecks, masterPassword: string, passwords: Record<string, string>): string => {

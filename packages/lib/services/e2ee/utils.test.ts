@@ -1,16 +1,19 @@
-import { afterAllCleanUp, setupDatabaseAndSynchronizer, switchClient, encryptionService, expectNotThrow, expectThrow, kvStore } from '../../testing/test-utils';
+import { afterAllCleanUp, setupDatabaseAndSynchronizer, switchClient, encryptionService, expectNotThrow, expectThrow, kvStore, msleep, runWithFakeTimers, loadEncryptionMasterKey } from '../../testing/test-utils';
 import MasterKey from '../../models/MasterKey';
-import { migrateMasterPassword, resetMasterPassword, showMissingMasterKeyMessage, updateMasterPassword } from './utils';
-import { localSyncInfo, masterKeyById, masterKeyEnabled, setActiveMasterKeyId, setMasterKeyEnabled, setPpk } from '../synchronizer/syncInfoUtils';
+import { activeMasterKeySanityCheck, migrateMasterPassword, migratePpk, resetMasterPassword, resolveE2eeEnabledStateConflict, setupAndEnableEncryption, showMissingMasterKeyMessage, showUnknownKeyFormatBanner, updateMasterPassword } from './utils';
+import { localSyncInfo, masterKeyById, masterKeyEnabled, saveLocalSyncInfo, setActiveMasterKeyId, setMasterKeyEnabled, setPpk } from '../synchronizer/syncInfoUtils';
 import Setting from '../../models/Setting';
-import { generateKeyPair, ppkPasswordIsValid } from './ppk';
+import { generateKeyPair, generateKeyPairWithAlgorithm, getPpkAlgorithm, ppkPasswordIsValid, testing__setPpkMigrations_ } from './ppk/ppk';
+import { PublicKeyAlgorithm } from './types';
+import { EncryptionMethod } from './EncryptionService';
+import { Second } from '@joplin/utils/time';
+import shim from '../../shim';
 
-describe('e2ee/utils', function() {
+describe('e2ee/utils', () => {
 
-	beforeEach(async (done) => {
+	beforeEach(async () => {
 		await setupDatabaseAndSynchronizer(1);
 		await switchClient(1);
-		done();
 	});
 
 	afterAll(async () => {
@@ -41,6 +44,69 @@ describe('e2ee/utils', function() {
 		const syncInfo = localSyncInfo();
 		syncInfo.masterKeys = [];
 		expect(showMissingMasterKeyMessage(syncInfo, [mk1.id, mk2.id])).toBe(false);
+	});
+
+	it.each([
+		[EncryptionMethod.KeyV1, false],
+		[1234, true],
+		[{ toString: 'throws if converted to string with String(...)' }, true],
+	])('should decide whether to show the unknown key format banner (encryption method: %j, should show: %j)', async (encryptionMethod, shouldShow) => {
+		await MasterKey.save({
+			...await encryptionService().generateMasterKey('111111'),
+			encryption_method: encryptionMethod as unknown as number,
+		});
+
+		expect(showUnknownKeyFormatBanner(localSyncInfo())).toBe(shouldShow);
+	});
+
+	it('should do ppk migration', async () => {
+		const { reset } = testing__setPpkMigrations_([PublicKeyAlgorithm.RsaV1, PublicKeyAlgorithm.RsaV2]);
+
+		try {
+			const syncInfo = localSyncInfo();
+			const testPassword = 'test--TEST';
+			Setting.setValue('encryption.masterPassword', testPassword);
+			syncInfo.ppk = await generateKeyPairWithAlgorithm(PublicKeyAlgorithm.RsaV1, encryptionService(), testPassword);
+			saveLocalSyncInfo(syncInfo);
+
+			expect(getPpkAlgorithm(localSyncInfo().ppk)).toBe(PublicKeyAlgorithm.RsaV1);
+			await migratePpk();
+			expect(getPpkAlgorithm(localSyncInfo().ppk)).toBe(PublicKeyAlgorithm.RsaV2);
+		} finally {
+			reset();
+		}
+	});
+
+	it('should not undo ppk migration when the most recent public key algorithm is not in the migrations list', async () => {
+		const { reset } = testing__setPpkMigrations_([PublicKeyAlgorithm.RsaV1]);
+
+		try {
+			const syncInfo = localSyncInfo();
+			const testPassword = 'test--TEST';
+			Setting.setValue('encryption.masterPassword', testPassword);
+			syncInfo.ppk = await generateKeyPairWithAlgorithm(PublicKeyAlgorithm.RsaV2, encryptionService(), testPassword);
+			saveLocalSyncInfo(syncInfo);
+
+			expect(getPpkAlgorithm(localSyncInfo().ppk)).toBe(PublicKeyAlgorithm.RsaV2);
+			await migratePpk();
+			expect(getPpkAlgorithm(localSyncInfo().ppk)).toBe(PublicKeyAlgorithm.RsaV2);
+		} finally {
+			reset();
+		}
+	});
+
+	it('should not migrate ppk if the key is up-to-date', async () => {
+		const syncInfo = localSyncInfo();
+		const testPassword = 'test 🔑';
+		Setting.setValue('encryption.masterPassword', testPassword);
+		const originalPpk = await generateKeyPair(encryptionService(), testPassword);
+		syncInfo.ppk = originalPpk;
+		saveLocalSyncInfo(syncInfo);
+
+		const lastChangeTime = localSyncInfo().keyTimestamp('ppk');
+		await migratePpk();
+		expect(localSyncInfo().keyTimestamp('ppk')).toBe(lastChangeTime);
+		expect(localSyncInfo().ppk.createdTime).toBe(originalPpk.createdTime);
 	});
 
 	it('should do the master password migration', async () => {
@@ -146,6 +212,92 @@ describe('e2ee/utils', function() {
 		expect(localSyncInfo().ppk.id).not.toBe(previousPpk.id);
 		expect(localSyncInfo().ppk.privateKey.ciphertext).not.toBe(previousPpk.privateKey.ciphertext);
 		expect(localSyncInfo().ppk.publicKey).not.toBe(previousPpk.publicKey);
+
+		// Also check that a new master key has been created, that it is active and enabled
+		expect(localSyncInfo().masterKeys.length).toBe(3);
+		expect(localSyncInfo().activeMasterKeyId).toBe(localSyncInfo().masterKeys[2].id);
+		expect(masterKeyEnabled(localSyncInfo().masterKeys[2])).toBe(true);
 	});
 
+	it('should fix active key selection issues - 1', async () => {
+		const masterPassword1 = '111111';
+		Setting.setValue('encryption.masterPassword', masterPassword1);
+		const mk1 = await MasterKey.save(await encryptionService().generateMasterKey(masterPassword1));
+		await msleep(1);
+		await MasterKey.save(await encryptionService().generateMasterKey(masterPassword1));
+		await msleep(1);
+		const mk3 = await MasterKey.save(await encryptionService().generateMasterKey(masterPassword1));
+		setActiveMasterKeyId(mk1.id);
+		setMasterKeyEnabled(mk1.id, false);
+
+		activeMasterKeySanityCheck();
+
+		const syncInfo = localSyncInfo();
+		expect(syncInfo.activeMasterKeyId).toBe(mk3.id);
+	});
+
+	it('should fix active key selection issues - 2', async () => {
+		// Should not do anything if the active key is already an enabled one.
+		const masterPassword1 = '111111';
+		Setting.setValue('encryption.masterPassword', masterPassword1);
+		const mk1 = await MasterKey.save(await encryptionService().generateMasterKey(masterPassword1));
+		await msleep(1);
+		await MasterKey.save(await encryptionService().generateMasterKey(masterPassword1));
+		setActiveMasterKeyId(mk1.id);
+
+		activeMasterKeySanityCheck();
+
+		const syncInfo = localSyncInfo();
+		expect(syncInfo.activeMasterKeyId).toBe(mk1.id);
+	});
+
+	it.each([
+		{
+			label: 'should allow re-enabling remote E2EE',
+			reEnable: true,
+			expectedFinalE2eeState: true,
+		},
+		{
+			label: 'should allow disabling local E2EE',
+			reEnable: false,
+			acceptConfirmDialog: true,
+			expectedFinalE2eeState: false,
+		},
+		{
+			label: 'should allow the user to cancel disabling local E2EE',
+			reEnable: false,
+			acceptConfirmDialog: false,
+			expectedFinalE2eeState: true,
+		},
+	])('should resolve E2EE enabled state conflicts: $label', async ({ reEnable, acceptConfirmDialog, expectedFinalE2eeState }) => {
+		await setupAndEnableEncryption(encryptionService(), await loadEncryptionMasterKey());
+
+		await runWithFakeTimers(async () => {
+			const confirmDialogSpy = jest.spyOn(shim, 'showConfirmationDialog');
+			confirmDialogSpy.mockImplementationOnce(async () => !!acceptConfirmDialog);
+			try {
+				const initialE2eeTimestamp = localSyncInfo().keyTimestamp('e2ee');
+				jest.advanceTimersByTime(Second);
+
+				const mockDispatch = jest.fn();
+				await resolveE2eeEnabledStateConflict(
+					encryptionService(),
+					reEnable,
+					mockDispatch,
+				);
+
+				if (reEnable) {
+					// The e2ee key timestamp should be increased to force a re-upload of the
+					// e2ee enabled state:
+					const finalE2eeTimestamp = localSyncInfo().keyTimestamp('e2ee');
+					expect(finalE2eeTimestamp).toBeGreaterThan(initialE2eeTimestamp);
+				} else {
+					expect(confirmDialogSpy).toHaveBeenCalled();
+				}
+				expect(localSyncInfo().e2ee).toBe(expectedFinalE2eeState);
+			} finally {
+				confirmDialogSpy.mockRestore();
+			}
+		});
+	});
 });

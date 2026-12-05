@@ -1,9 +1,9 @@
-import { applyManifestOverrides, getObsoleteManifests, ManifestOverrides } from './overrideUtils';
+import { applyManifestOverrides, getObsoleteManifests, getSupersededPackages, ManifestOverrides, validateManifestOverrides } from './overrideUtils';
 
 describe('overrideUtils', () => {
 
 	test('should get the obsolete manifests', () => {
-		const manifestOverrides: any = {
+		const manifestOverrides: Record<string, { _obsolete?: boolean; description?: string; [key: string]: unknown }> = {
 			'ambrt.backlinksToNote': {
 				'manifest_version': 1,
 				'id': 'ambrt.backlinksToNote',
@@ -44,14 +44,14 @@ describe('overrideUtils', () => {
 	});
 
 	test('should apply the overrides', () => {
-		const manifests: any = {
+		const manifests = {
 			'io.github.jackgruber.copytags': {
 				'manifest_version': 1,
 				'id': 'io.github.jackgruber.copytags',
 				'app_min_version': '1.6.2',
 				'version': '1.0.1',
 				'name': 'Tagging',
-				'description': 'Plugin to extend the Joplin tagging menu with a coppy all tags and a tagging dialog with more control. (Formerly Copy Tags).',
+				'description': 'Plugin to extend the Joplin tagging menu with a copy all tags and a tagging dialog with more control. (Formerly Copy Tags).',
 				'author': 'JackGruber',
 				'homepage_url': 'https://github.com/JackGruber/joplin-plugin-tagging/blob/master/README.md',
 				'repository_url': 'https://github.com/JackGruber/joplin-plugin-tagging',
@@ -92,4 +92,35 @@ describe('overrideUtils', () => {
 		expect(updatedManifests['joplin.plugin.ambrt.backlinksToNote']._recommended).toBe(undefined);
 	});
 
+	test('should get superseded packages', () => {
+		const manifestOverrides = {
+			'joplin.plugin.benji.favorites': {
+				_superseded_package: 'joplin-plugin-benji-favorites',
+			},
+			'io.github.jackgruber.copytags': {
+				_recommended: true,
+			},
+		};
+		const supersededPackages = getSupersededPackages(manifestOverrides);
+		expect(supersededPackages).toMatchObject(['joplin-plugin-benji-favorites']);
+	});
+
+	test.each([
+		[['>=1.2.3', '1.0.0'], true],
+		[['1.2'], false],
+		[[] as string[], false],
+		['1.2.3', false],
+	])('should validate blocked versions (%j)', (blockedVersions, isValid) => {
+		const overrides = { 'org.joplinapp.plugins.ToggleSidebars': { _blocked_versions: blockedVersions } } as ManifestOverrides;
+		if (isValid) {
+			expect(() => validateManifestOverrides(overrides)).not.toThrow();
+		} else {
+			expect(() => validateManifestOverrides(overrides)).toThrow('Invalid _blocked_versions');
+		}
+	});
+
+	test('should not allow blocking a plugin that is not in the manifests', () => {
+		const overrides: ManifestOverrides = { 'does.not.exist': { _blocked_versions: ['*'] } };
+		expect(() => applyManifestOverrides({}, overrides)).toThrow('Cannot block plugin does.not.exist');
+	});
 });

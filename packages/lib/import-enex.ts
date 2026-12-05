@@ -1,25 +1,28 @@
 import uuid from './uuid';
-import BaseModel from './BaseModel';
 import Note from './models/Note';
 import Tag from './models/Tag';
 import Resource from './models/Resource';
 import Setting from './models/Setting';
-import time from './time';
 import shim from './shim';
-import { NoteEntity } from './services/database/types';
+import { NoteEntity, ResourceEntity } from './services/database/types';
 import { enexXmlToMd } from './import-enex-md-gen';
 import { MarkupToHtml } from '@joplin/renderer';
-const moment = require('moment');
-const { wrapError } = require('./errorUtils');
+import { fileExtension, friendlySafeFilename, safeFileExtension } from './path-utils';
+import { extractUrls as extractUrlsFromHtml } from '@joplin/utils/html';
+import { extractUrls as extractUrlsFromMarkdown } from '@joplin/utils/markdown';
+import moment from 'moment';
+import { wrapError } from './errorUtils';
 const { enexXmlToHtml } = require('./import-enex-html-gen.js');
-const Levenshtein = require('levenshtein');
 const md5 = require('md5');
 const { Base64Decode } = require('base64-stream');
-const md5File = require('md5-file');
-const { mime } = require('./mime-utils');
+import * as mime from './mime-utils';
+import type * as FsExtra from 'fs-extra';
 
-// const Promise = require('promise');
-const fs = require('fs-extra');
+let fs_: typeof FsExtra = null;
+const fs = () => {
+	fs_ ??= shim.requireDynamic('fs-extra');
+	return fs_;
+};
 
 function dateToTimestamp(s: string, defaultValue: number = null): number {
 	// Most dates seem to be in this format
@@ -53,16 +56,16 @@ async function decodeBase64File(sourceFilePath: string, destFilePath: string) {
 	// would be ignored. I don't think it's happening anymore, but something to keep in mind
 	// anyway.
 
-	return new Promise(function(resolve, reject) {
+	return new Promise((resolve, reject) => {
 		// Note: we manually handle closing the file so that we can
 		// force flusing it before close. This is needed because
 		// "end" might be called before the file has been flushed
 		// to disk, thus resulting in the calling code to find a
 		// file with size 0.
 
-		const destFile = fs.openSync(destFilePath, 'w');
-		const sourceStream = fs.createReadStream(sourceFilePath);
-		const destStream = fs.createWriteStream(destFile, {
+		const destFile = fs().openSync(destFilePath, 'w');
+		const sourceStream = fs().createReadStream(sourceFilePath);
+		const destStream = fs().createWriteStream(destFilePath, {
 			fd: destFile,
 			autoClose: false,
 		});
@@ -72,70 +75,25 @@ async function decodeBase64File(sourceFilePath: string, destFilePath: string) {
 		// because even if the source has finished sending data, the destination might not have
 		// finished receiving it and writing it to disk.
 		destStream.on('finish', () => {
-			fs.fdatasyncSync(destFile);
-			fs.closeSync(destFile);
+			fs().fdatasyncSync(destFile);
+			fs().closeSync(destFile);
 			resolve(null);
 		});
 
-		sourceStream.on('error', (error: any) => reject(error));
-		destStream.on('error', (error: any) => reject(error));
+		sourceStream.on('error', (error: Error) => reject(error));
+		destStream.on('error', (error: Error) => reject(error));
 	});
 }
 
-async function md5FileAsync(filePath: string): Promise<string> {
-	return new Promise((resolve, reject) => {
-		md5File(filePath, (error: any, hash: string) => {
-			if (error) {
-				reject(error);
-				return;
-			}
-
-			resolve(hash);
-		});
-	});
-}
-
-function removeUndefinedProperties(note: NoteEntity) {
-	const output: any = {};
+function removeUndefinedProperties<T>(note: T): T {
+	const output: Record<string, unknown> = {};
 	for (const n in note) {
 		if (!note.hasOwnProperty(n)) continue;
-		const v = (note as any)[n];
+		const v = (note as Record<string, unknown>)[n];
 		if (v === undefined || v === null) continue;
 		output[n] = v;
 	}
-	return output;
-}
-
-function levenshteinPercent(s1: string, s2: string) {
-	const l = new Levenshtein(s1, s2);
-	if (!s1.length || !s2.length) return 1;
-	return Math.abs(l.distance / s1.length);
-}
-
-async function fuzzyMatch(note: ExtractedNote) {
-	if (note.created_time < time.unixMs() - 1000 * 60 * 60 * 24 * 360) {
-		const notes = await Note.modelSelectAll('SELECT * FROM notes WHERE is_conflict = 0 AND created_time = ? AND title = ?', [note.created_time, note.title]);
-		return notes.length !== 1 ? null : notes[0];
-	}
-
-	const notes = await Note.modelSelectAll('SELECT * FROM notes WHERE is_conflict = 0 AND created_time = ?', [note.created_time]);
-	if (notes.length === 0) return null;
-	if (notes.length === 1) return notes[0];
-
-	let lowestL = 1;
-	let lowestN = null;
-	for (let i = 0; i < notes.length; i++) {
-		const n = notes[i];
-		const l = levenshteinPercent(note.title, n.title);
-		if (l < lowestL) {
-			lowestL = l;
-			lowestN = n;
-		}
-	}
-
-	if (lowestN && lowestL < 0.2) return lowestN;
-
-	return null;
+	return output as T;
 }
 
 interface ExtractedResource {
@@ -151,46 +109,73 @@ interface ExtractedResource {
 	title?: string;
 }
 
+interface ExtractedTask {
+	title: string;
+	completed: boolean;
+	groupId: string;
+}
+
 interface ExtractedNote extends NoteEntity {
 	resources?: ExtractedResource[];
+	tasks: ExtractedTask[];
 	tags?: string[];
 	title?: string;
 	bodyXml?: string;
-	// is_todo?: boolean;
+	evernoteId?: string;
 }
 
-// At this point we have the resource has it's been parsed from the XML, but additional
-// processing needs to be done to get the final resource file, its size, MD5, etc.
+// Those are the notes that have been parsed and saved to Joplin. We don't keep
+// in memory the whole `ExtractedNote` because it contains resource data, etc.
+// We only keep what is needed to restore the note links.
+interface SavedNote {
+	id: string;
+	body: string;
+}
+
+// At this point we have the resource as it's been parsed from the XML, but
+// additional processing needs to be done to get the final resource file, its
+// size, MD5, etc.
 async function processNoteResource(resource: ExtractedResource) {
-	if (!resource.hasData) {
-		// Some resources have no data, go figure, so we need a special case for this.
-		resource.id = md5(Date.now() + Math.random());
+	const handleNoDataResource = async (resource: ExtractedResource, setId: boolean) => {
+		if (setId) resource.id = md5(Date.now() + Math.random());
 		resource.size = 0;
 		resource.dataFilePath = `${Setting.value('tempDir')}/${resource.id}.empty`;
-		await fs.writeFile(resource.dataFilePath, '');
+		await shim.fsDriver().writeFile(resource.dataFilePath, '');
+	};
+
+	if (!resource.hasData) {
+		// Some resources have no data, go figure, so we need a special case for this.
+		await handleNoDataResource(resource, true);
 	} else {
-		if (resource.dataEncoding == 'base64') {
+		// If encoding is not specified, it defaults to base64.
+		// Source: enex.dtd: <!ATTLIST data encoding (base64) "base64">
+		const dataEncoding = resource.dataEncoding ? resource.dataEncoding : 'base64';
+
+		if (dataEncoding === 'base64') {
 			const decodedFilePath = `${resource.dataFilePath}.decoded`;
 			await decodeBase64File(resource.dataFilePath, decodedFilePath);
 			resource.dataFilePath = decodedFilePath;
-		} else if (resource.dataEncoding) {
-			throw new Error(`Cannot decode resource with encoding: ${resource.dataEncoding}`);
+		} else if (dataEncoding) {
+			throw new Error(`Cannot decode resource with encoding: ${dataEncoding}`);
 		}
 
-		const stats = fs.statSync(resource.dataFilePath);
+		const stats = await shim.fsDriver().stat(resource.dataFilePath);
 		resource.size = stats.size;
 
 		if (!resource.id) {
-			// If no resource ID is present, the resource ID is actually the MD5 of the data.
-			// This ID will match the "hash" attribute of the corresponding <en-media> tag.
-			// resourceId = md5(decodedData);
-			resource.id = await md5FileAsync(resource.dataFilePath);
+			// If no resource ID is present, the resource ID is actually the MD5
+			// of the data. This ID will match the "hash" attribute of the
+			// corresponding <en-media> tag. resourceId = md5(decodedData);
+			resource.id = await shim.fsDriver().md5File(resource.dataFilePath);
 		}
 
 		if (!resource.id || !resource.size) {
-			const debugTemp = Object.assign({}, resource);
-			debugTemp.data = debugTemp.data ? `${debugTemp.data.substr(0, 32)}...` : debugTemp.data;
-			throw new Error(`This resource was not added because it has no ID or no content: ${JSON.stringify(debugTemp)}`);
+			// Don't throw an error because it happens semi-frequently,
+			// especially on notes that comes from the Evernote Web Clipper and
+			// we can't do anything about it. Previously we would throw the
+			// error "This resource was not added because it has no ID or no
+			// content".
+			await handleNoDataResource(resource, !resource.id);
 		}
 	}
 
@@ -202,10 +187,16 @@ async function saveNoteResources(note: ExtractedNote) {
 	for (let i = 0; i < note.resources.length; i++) {
 		const resource = note.resources[i];
 
-		const toSave = Object.assign({}, resource);
+		const toSave: ResourceEntity & Partial<Pick<ExtractedResource, 'dataFilePath' | 'dataEncoding' | 'hasData'>> = { ...resource };
 		delete toSave.dataFilePath;
 		delete toSave.dataEncoding;
 		delete toSave.hasData;
+		toSave.file_extension = resource.filename ? safeFileExtension(fileExtension(resource.filename)) : '';
+
+		// ENEX resource filenames can contain slashes, which may confuse other
+		// parts of the app, which expect this `filename` field to be safe.
+		// Fixes https://github.com/laurent22/joplin/issues/8823
+		toSave.filename = toSave.filename ? friendlySafeFilename(toSave.filename, 255, true) : '';
 
 		// The same resource sometimes appear twice in the same enex (exact same ID and file).
 		// In that case, just skip it - it means two different notes might be linked to the
@@ -213,7 +204,7 @@ async function saveNoteResources(note: ExtractedNote) {
 		const existingResource = await Resource.load(toSave.id);
 		if (existingResource) continue;
 
-		await fs.move(resource.dataFilePath, Resource.fullPath(toSave), { overwrite: true });
+		await shim.fsDriver().move(resource.dataFilePath, Resource.fullPath(toSave));
 		await Resource.save(toSave, { isNew: true });
 		resourcesCreated++;
 	}
@@ -235,26 +226,26 @@ async function saveNoteTags(note: ExtractedNote) {
 	return notesTagged;
 }
 
-interface ImportOptions {
-	fuzzyMatching?: boolean;
-	onProgress?: Function;
-	onError?: Function;
-	outputFormat?: string;
+export interface ImportProgressState {
+	loaded: number;
+	created: number;
+	updated: number;
+	skipped: number;
+	resourcesCreated: number;
+	notesTagged: number;
 }
 
-async function saveNoteToStorage(note: ExtractedNote, importOptions: ImportOptions) {
-	importOptions = Object.assign({}, {
-		fuzzyMatching: false,
-	}, importOptions);
+export interface ImportOptions {
+	onProgress?: (progressState: ImportProgressState)=> void;
+	onError?: (error: Error)=> void;
+	outputFormat?: string;
+	batchSize?: number;
+}
 
-	note = Note.filter(note as any);
-
-	const existingNote = importOptions.fuzzyMatching ? await fuzzyMatch(note) : null;
+async function saveNoteToStorage(note: ExtractedNote) {
+	note = Note.filter(note) as ExtractedNote;
 
 	const result = {
-		noteCreated: false,
-		noteUpdated: false,
-		noteSkipped: false,
 		resourcesCreated: 0,
 		notesTagged: 0,
 	};
@@ -265,39 +256,27 @@ async function saveNoteToStorage(note: ExtractedNote, importOptions: ImportOptio
 	const notesTagged = await saveNoteTags(note);
 	result.notesTagged += notesTagged;
 
-	if (existingNote) {
-		const diff = BaseModel.diffObjects(existingNote, note);
-		delete diff.tags;
-		delete diff.resources;
-		delete diff.id;
-
-		if (!Object.getOwnPropertyNames(diff).length) {
-			result.noteSkipped = true;
-			return result;
-		}
-
-		diff.id = existingNote.id;
-		diff.type_ = existingNote.type_;
-		await Note.save(diff, { autoTimestamp: false });
-		result.noteUpdated = true;
-	} else {
-		await Note.save(note, {
-			isNew: true,
-			autoTimestamp: false,
-		});
-		result.noteCreated = true;
-	}
+	await Note.save(note, {
+		isNew: true,
+		autoTimestamp: false,
+	});
 
 	return result;
 }
 
 interface Node {
 	name: string;
-	attributes: Record<string, any>;
+	attributes: Record<string, string>;
 }
 
 interface NoteResourceRecognition {
 	objID?: string;
+}
+
+interface SaxParser {
+	line: number;
+	column: number;
+	resume: ()=> SaxParser;
 }
 
 const preProcessFile = async (filePath: string): Promise<string> => {
@@ -335,16 +314,93 @@ const preProcessFile = async (filePath: string): Promise<string> => {
 	// return newFilePath;
 };
 
-export default async function importEnex(parentFolderId: string, filePath: string, importOptions: ImportOptions = null) {
-	if (!importOptions) importOptions = {};
-	if (!('fuzzyMatching' in importOptions)) importOptions.fuzzyMatching = false;
-	if (!('onProgress' in importOptions)) importOptions.onProgress = function() {};
-	if (!('onError' in importOptions)) importOptions.onError = function() {};
+// Evernote doesn't escape "&" in the "evernote.caption" fields. The parser
+// recovers from this on its own, but in strict mode it's fatal, so one stray
+// character would prevent the whole file from being imported.
+const recoverableParsingErrors = [
+	'Invalid character in entity name',
+	'Invalid character entity',
+];
 
-	function handleSaxStreamEvent(fn: Function) {
-		return function(...args: any[]) {
+const isRecoverableParsingError = (error: Error) => {
+	return recoverableParsingErrors.some(m => error.message.includes(m));
+};
+
+// An error the importer recovered from - the import still completed.
+export interface RecoverableError extends Error {
+	recoverable?: boolean;
+}
+
+export const isRecoverableError = (error: Error | string) => {
+	return typeof error !== 'string' && !!(error as RecoverableError).recoverable;
+};
+
+const isEvernoteUrl = (url: string) => {
+	url = url.toLowerCase();
+	return url.startsWith('evernote://') || url.startsWith('https://share.evernote.com/note/');
+};
+
+type NoteId = string;
+type OnLoadNoteIdsByTitle = (title: string)=> NoteId[]|Promise<NoteId[]>;
+
+export const restoreEnexNoteLinks = async (notes: AsyncIterable<SavedNote>, noteTitlesToIds: OnLoadNoteIdsByTitle, importOptions: ImportOptions) => {
+	// --------------------------------------------------------
+	// Convert the Evernote note links to Joplin note links. If
+	// we don't find a matching note, or if there are multiple
+	// matching notes, we leave the Evernote links as is.
+	// --------------------------------------------------------
+
+	const noteIdsWithUnresolvedLinks = [];
+	for await (const note of notes) {
+		const links = importOptions.outputFormat === 'html' ?
+			extractUrlsFromHtml(note.body) :
+			extractUrlsFromMarkdown(note.body);
+
+		let noteChanged = false;
+		let hasUnresolvedLink = false;
+
+		for (const link of links) {
+			if (!isEvernoteUrl(link.url)) continue;
+
+			const matchingNoteIds = await noteTitlesToIds(link.title);
+			if (matchingNoteIds.length === 1) {
+				note.body = note.body.replace(link.url, `:/${matchingNoteIds[0]}`);
+				noteChanged = true;
+			} else {
+				hasUnresolvedLink = true;
+			}
+		}
+
+		if (noteChanged) {
+			await Note.save({
+				id: note.id,
+				body: note.body,
+				updated_time: Date.now(),
+			}, {
+				autoTimestamp: false,
+			});
+		}
+
+		if (hasUnresolvedLink) {
+			noteIdsWithUnresolvedLinks.push(note.id);
+		}
+	}
+
+	return { noteIdsWithUnresolvedLinks };
+};
+
+interface ParseNotesResult {
+	savedNotes: SavedNote[];
+	noteTitlesToIds: Map<string, string[]>;
+}
+
+const parseNotes = async (parentFolderId: string, filePath: string, importOptions: ImportOptions = null): Promise<ParseNotesResult> => {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- sax event handlers receive heterogeneous payloads (Node, Tag, string, Error); wrapped here so any throw is funnelled to onError
+	function handleSaxStreamEvent(fn: (...args: any[])=> void) {
+		// eslint-disable-next-line @typescript-eslint/no-explicit-any -- See above
+		return function(this: { _parser?: unknown }, ...args: any[]) {
 			// Pass the parser to the wrapped function for debugging purposes
-			if (this._parser) (fn as any)._parser = this._parser;
+			if (this._parser) (fn as unknown as { _parser?: unknown })._parser = this._parser;
 
 			try {
 				fn.call(this, ...args);
@@ -361,7 +417,7 @@ export default async function importEnex(parentFolderId: string, filePath: strin
 	const fileToProcess = await preProcessFile(filePath);
 	const needToDeleteFileToProcess = fileToProcess !== filePath;
 
-	return new Promise((resolve) => {
+	return new Promise((resolve, reject) => {
 		const progressState = {
 			loaded: 0,
 			created: 0,
@@ -371,7 +427,7 @@ export default async function importEnex(parentFolderId: string, filePath: strin
 			notesTagged: 0,
 		};
 
-		const stream = fs.createReadStream(fileToProcess);
+		const stream = fs().createReadStream(fileToProcess);
 
 		const options = {};
 		const strict = true;
@@ -379,14 +435,18 @@ export default async function importEnex(parentFolderId: string, filePath: strin
 
 		const nodes: Node[] = []; // LIFO list of nodes so that we know in which node we are in the onText event
 		let note: ExtractedNote = null;
-		let noteAttributes: Record<string, any> = null;
+		let noteAttributes: Record<string, string> = null;
 		let noteResource: ExtractedResource = null;
-		let noteResourceAttributes: Record<string, any> = null;
+		let noteTask: ExtractedTask = null;
+		let noteResourceAttributes: Record<string, string> = null;
 		let noteResourceRecognition: NoteResourceRecognition = null;
 		const notes: ExtractedNote[] = [];
 		let processingNotes = false;
+		const savedNotes: SavedNote[] = [];
+		const createdNoteIds: string[] = [];
+		const noteTitlesToIds = new Map<string, string[]>();
 
-		const createErrorWithNoteTitle = (fnThis: any, error: any) => {
+		const createErrorWithNoteTitle = (fnThis: { _parser?: SaxParser } | null, error: Error) => {
 			const line = [];
 
 			const parser = fnThis ? fnThis._parser : null;
@@ -405,8 +465,8 @@ export default async function importEnex(parentFolderId: string, filePath: strin
 			return error;
 		};
 
-		stream.on('error', function(error: any) {
-			importOptions.onError(createErrorWithNoteTitle(this, error));
+		stream.on('error', function(error: Error) {
+			importOptions.onError(createErrorWithNoteTitle(this as { _parser?: SaxParser }, error));
 		});
 
 		function currentNodeName() {
@@ -442,20 +502,24 @@ export default async function importEnex(parentFolderId: string, filePath: strin
 						note.resources[i] = resource;
 					}
 
-					const body = importOptions.outputFormat === 'html' ?
+					// --------------------------------------------------------
+					// Convert the ENEX body to either Markdown or HTML
+					// --------------------------------------------------------
+
+					const body: string = importOptions.outputFormat === 'html' ?
 						await enexXmlToHtml(note.bodyXml, note.resources) :
-						await enexXmlToMd(note.bodyXml, note.resources);
+						await enexXmlToMd(note.bodyXml, note.resources, note.tasks);
 					delete note.bodyXml;
 
+					// --------------------------------------------------------
+					// Finish setting up the note
+					// --------------------------------------------------------
+
+					note.id = uuid.create();
 					note.markup_language = importOptions.outputFormat === 'html' ?
 						MarkupToHtml.MARKUP_LANGUAGE_HTML :
 						MarkupToHtml.MARKUP_LANGUAGE_MARKDOWN;
 
-					// console.info('*************************************************************************');
-					// console.info(body);
-					// console.info('*************************************************************************');
-
-					note.id = uuid.create();
 					note.parent_id = parentFolderId;
 					note.body = body;
 
@@ -470,15 +534,17 @@ export default async function importEnex(parentFolderId: string, filePath: strin
 					// that case
 					if (!note.updated_time) note.updated_time = note.created_time;
 
-					const result = await saveNoteToStorage(note, importOptions);
+					const result = await saveNoteToStorage(note);
 
-					if (result.noteUpdated) {
-						progressState.updated++;
-					} else if (result.noteCreated) {
-						progressState.created++;
-					} else if (result.noteSkipped) {
-						progressState.skipped++;
-					}
+					createdNoteIds.push(note.id);
+					if (!noteTitlesToIds.has(note.title)) noteTitlesToIds.set(note.title, []);
+					noteTitlesToIds.get(note.title).push(note.id);
+					savedNotes.push({
+						id: note.id,
+						body: note.body,
+					});
+
+					progressState.created++;
 					progressState.resourcesCreated += result.resourcesCreated;
 					progressState.notesTagged += result.notesTagged;
 					importOptions.onProgress(progressState);
@@ -493,8 +559,28 @@ export default async function importEnex(parentFolderId: string, filePath: strin
 			return true;
 		}
 
-		saxStream.on('error', function(error: any) {
-			importOptions.onError(createErrorWithNoteTitle(this, error));
+		saxStream.on('error', function(error: RecoverableError) {
+			const parser = (this as { _parser?: SaxParser })._parser;
+			const canRecover = !!parser && isRecoverableParsingError(error);
+
+			// So that the caller can log it without reporting a failed import.
+			error.recoverable = canRecover;
+
+			importOptions.onError(createErrorWithNoteTitle(this as { _parser?: SaxParser }, error));
+
+			if (canRecover) {
+				// Node disconnects the source stream whenever the destination
+				// emits "error", so without piping it again the rest of the file
+				// - and the "end" event - would never be received.
+				parser.resume();
+				stream.pipe(saxStream);
+				return;
+			}
+
+			// We need to reject the promise here, or parsing will get stuck
+			// ("end" handler will never be called).
+			// https://github.com/laurent22/joplin/issues/8699
+			reject(error);
 		});
 
 		saxStream.on('text', handleSaxStreamEvent(function(text: string) {
@@ -505,7 +591,7 @@ export default async function importEnex(parentFolderId: string, filePath: strin
 			} else if (noteResourceAttributes) {
 				noteResourceAttributes[n] = text;
 			} else if (noteResource) {
-				if (n == 'data') {
+				if (n === 'data') {
 					if (!noteResource.dataEncoding) {
 						const attr = currentNodeAttributes();
 						noteResource.dataEncoding = attr.encoding;
@@ -517,23 +603,32 @@ export default async function importEnex(parentFolderId: string, filePath: strin
 
 					noteResource.hasData = true;
 
-					fs.appendFileSync(noteResource.dataFilePath, text);
+					fs().appendFileSync(noteResource.dataFilePath, text);
 				} else {
-					if (!(n in noteResource)) (noteResource as any)[n] = '';
-					(noteResource as any)[n] += text;
+					const r = noteResource as unknown as Record<string, string>;
+					if (!(n in r)) r[n] = '';
+					r[n] += text;
+				}
+			} else if (noteTask) {
+				if (n === 'title') {
+					noteTask.title = text;
+				} else if (n === 'taskStatus') {
+					noteTask.completed = text === 'completed';
+				} else if (n === 'taskGroupNoteLevelID') {
+					noteTask.groupId = text;
 				}
 			} else if (note) {
-				if (n == 'title') {
+				if (n === 'title') {
 					note.title = text;
-				} else if (n == 'created') {
+				} else if (n === 'created') {
 					note.created_time = dateToTimestamp(text, 0);
-				} else if (n == 'updated') {
+				} else if (n === 'updated') {
 					note.updated_time = dateToTimestamp(text, 0);
-				} else if (n == 'tag') {
+				} else if (n === 'tag') {
 					note.tags.push(text);
-				} else if (n == 'note') {
+				} else if (n === 'note') {
 					// Ignore - white space between the opening tag <note> and the first sub-tag
-				} else if (n == 'content') {
+				} else if (n === 'content') {
 					// Ignore - white space between the opening tag <content> and the <![CDATA[< block where the content actually is
 				} else {
 					console.warn(createErrorWithNoteTitle(this, new Error(`Unsupported note tag: ${n}`)));
@@ -541,36 +636,43 @@ export default async function importEnex(parentFolderId: string, filePath: strin
 			}
 		}));
 
-		saxStream.on('opentag', handleSaxStreamEvent(function(node: Node) {
+		saxStream.on('opentag', handleSaxStreamEvent((node: Node) => {
 			const n = node.name.toLowerCase();
 			nodes.push(node);
 
-			if (n == 'note') {
+			if (n === 'note') {
 				note = {
 					resources: [],
+					tasks: [],
 					tags: [],
 					bodyXml: '',
 				};
-			} else if (n == 'resource-attributes') {
+			} else if (n === 'resource-attributes') {
 				noteResourceAttributes = {};
-			} else if (n == 'recognition') {
+			} else if (n === 'recognition') {
 				if (noteResource) noteResourceRecognition = {};
-			} else if (n == 'note-attributes') {
+			} else if (n === 'note-attributes') {
 				noteAttributes = {};
-			} else if (n == 'resource') {
+			} else if (n === 'resource') {
 				noteResource = {
 					hasData: false,
+				};
+			} else if (n === 'task') {
+				noteTask = {
+					title: '',
+					completed: false,
+					groupId: '',
 				};
 			}
 		}));
 
-		saxStream.on('cdata', handleSaxStreamEvent(function(data: any) {
+		saxStream.on('cdata', handleSaxStreamEvent((data: string) => {
 			const n = currentNodeName();
 
 			if (noteResourceRecognition) {
 				noteResourceRecognition.objID = extractRecognitionObjId(data);
 			} else if (note) {
-				if (n == 'content') {
+				if (n === 'content') {
 					note.bodyXml += data;
 				}
 			}
@@ -579,7 +681,7 @@ export default async function importEnex(parentFolderId: string, filePath: strin
 		saxStream.on('closetag', handleSaxStreamEvent(function(n: string) {
 			nodes.pop();
 
-			if (n == 'note') {
+			if (n === 'note') {
 				note = removeUndefinedProperties(note);
 
 				progressState.loaded++;
@@ -587,25 +689,26 @@ export default async function importEnex(parentFolderId: string, filePath: strin
 
 				notes.push(note);
 
-				if (notes.length >= 10) {
+				if (notes.length >= importOptions.batchSize) {
+					// eslint-disable-next-line promise/prefer-await-to-then -- Old code before rule was applied
 					processNotes().catch(error => {
-						importOptions.onError(createErrorWithNoteTitle(this, error));
+						importOptions.onError(createErrorWithNoteTitle(this as { _parser?: SaxParser }, error));
 					});
 				}
 				note = null;
-			} else if (n == 'recognition' && noteResource) {
+			} else if (n === 'recognition' && noteResource) {
 				noteResource.id = noteResourceRecognition.objID;
 				noteResourceRecognition = null;
-			} else if (n == 'resource-attributes') {
+			} else if (n === 'resource-attributes') {
 				noteResource.filename = noteResourceAttributes['file-name'];
 				if (noteResourceAttributes['source-url']) noteResource.sourceUrl = noteResourceAttributes['source-url'];
 				noteResourceAttributes = null;
-			} else if (n == 'note-attributes') {
-				note.latitude = noteAttributes.latitude;
-				note.longitude = noteAttributes.longitude;
-				note.altitude = noteAttributes.altitude;
+			} else if (n === 'note-attributes') {
+				note.latitude = noteAttributes.latitude as unknown as number;
+				note.longitude = noteAttributes.longitude as unknown as number;
+				note.altitude = noteAttributes.altitude as unknown as number;
 				note.author = noteAttributes.author ? noteAttributes.author.trim() : '';
-				note.is_todo = noteAttributes['reminder-order'] !== '0' && !!noteAttributes['reminder-order'] as any;
+				note.is_todo = (noteAttributes['reminder-order'] !== '0' && !!noteAttributes['reminder-order']) ? 1 : 0;
 				note.todo_due = dateToTimestamp(noteAttributes['reminder-time'], 0);
 				note.todo_completed = dateToTimestamp(noteAttributes['reminder-done-time'], 0);
 				note.order = dateToTimestamp(noteAttributes['reminder-order'], 0);
@@ -613,7 +716,10 @@ export default async function importEnex(parentFolderId: string, filePath: strin
 				note.source_url = noteAttributes['source-url'] ? noteAttributes['source-url'].trim() : '';
 
 				noteAttributes = null;
-			} else if (n == 'resource') {
+			} else if (n === 'task') {
+				note.tasks.push(noteTask);
+				noteTask = null;
+			} else if (n === 'resource') {
 				let mimeType = noteResource.mime ? noteResource.mime.trim() : '';
 
 				// Evernote sometimes gives an invalid or generic
@@ -645,19 +751,46 @@ export default async function importEnex(parentFolderId: string, filePath: strin
 			}
 		}));
 
-		saxStream.on('end', handleSaxStreamEvent(function() {
+		saxStream.on('end', handleSaxStreamEvent(() => {
 			// Wait till there is no more notes to process.
 			const iid = shim.setInterval(() => {
+				// eslint-disable-next-line promise/prefer-await-to-then -- Old code before rule was applied
 				void processNotes().then(allDone => {
 					if (allDone) {
 						shim.clearTimeout(iid);
 						if (needToDeleteFileToProcess) void shim.fsDriver().remove(fileToProcess);
-						resolve(null);
+						resolve({
+							savedNotes,
+							noteTitlesToIds,
+						});
 					}
 				});
-			}, 500);
+			}, 1000);
 		}));
 
 		stream.pipe(saxStream);
 	});
+};
+
+export default async function importEnex(parentFolderId: string, filePath: string, importOptions: ImportOptions = null) {
+	if (!importOptions) importOptions = {};
+	if (!('onProgress' in importOptions)) importOptions.onProgress = function() {};
+	if (!('onError' in importOptions)) importOptions.onError = function() {};
+	if (!('batchSize' in importOptions)) importOptions.batchSize = 10;
+
+	const result = await parseNotes(parentFolderId, filePath, importOptions);
+
+	const noteIterator = (async function*() {
+		for (const note of result.savedNotes) {
+			yield note;
+		}
+	})();
+	const titleToIds = (title: string) => result.noteTitlesToIds.get(title) ?? [];
+
+	const { noteIdsWithUnresolvedLinks } = await restoreEnexNoteLinks(
+		noteIterator,
+		titleToIds,
+		importOptions,
+	);
+	return { noteIdsWithUnresolvedLinks, parentFolderId };
 }

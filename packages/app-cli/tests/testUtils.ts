@@ -2,7 +2,7 @@ import PluginService from '@joplin/lib/services/plugins/PluginService';
 import PluginRunner from '../app/services/plugins/PluginRunner';
 
 export interface PluginServiceOptions {
-	getState?(): Record<string, any>;
+	getState?(): Record<string, unknown>;
 }
 
 export function newPluginService(appVersion = '1.4', options: PluginServiceOptions = null): PluginService {
@@ -19,7 +19,7 @@ export function newPluginService(appVersion = '1.4', options: PluginServiceOptio
 		{
 			dispatch: () => {},
 			getState: options.getState ? options.getState : () => {},
-		}
+		},
 	);
 	return service;
 }

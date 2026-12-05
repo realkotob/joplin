@@ -1,18 +1,23 @@
 import { Theme } from '../../themes/type';
-const { camelCaseToDash, formatCssSize } = require('../../string-utils');
+import { camelCaseToDash, formatCssSize } from '../../string-utils';
 
-// function quoteCssValue(name: string, value: string): string {
-// 	const needsQuote = ['appearance', 'codeMirrorTheme', 'codeThemeCss'].includes(name);
-// 	if (needsQuote) return `'${value}'`;
-// 	return value;
-// }
+const isColor = (v: unknown): v is { color: unknown; model: unknown; valpha: unknown } => {
+	return !!v && typeof v === 'object' && ('color' in v) && ('model' in v) && ('valpha' in v);
+};
 
 export default function(theme: Theme) {
 	const lines = [];
 	lines.push(':root {');
 
-	for (const name in theme) {
-		const value = (theme as any)[name];
+	const names = Object.keys(theme).sort();
+
+	for (const name of names) {
+		const value = (theme as unknown as Record<string, unknown>)[name];
+
+		if (typeof value === 'object' && !isColor(value)) continue;
+		if (value === undefined || value === null) continue;
+		if (typeof value === 'number' && isNaN(value)) continue;
+
 		const newName = `--joplin-${camelCaseToDash(name)}`;
 		const formattedValue = typeof value === 'number' && newName.indexOf('opacity') < 0 ? formatCssSize(value) : value;
 		lines.push(`\t${newName}: ${formattedValue};`);

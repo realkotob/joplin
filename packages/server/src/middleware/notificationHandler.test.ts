@@ -1,8 +1,9 @@
 import { createUserAndSession, beforeAllDb, afterAllTests, beforeEachDb, models, koaAppContext, koaNext } from '../utils/testing/testUtils';
 import { Notification, UserFlagType } from '../services/database/types';
-import { defaultAdminEmail, defaultAdminPassword } from '../db';
+import { defaultAdminEmail } from '../db';
 import notificationHandler from './notificationHandler';
 import { AppContext } from '../utils/types';
+import config from '../config';
 
 const runNotificationHandler = async (sessionId: string): Promise<AppContext> => {
 	const context = await koaAppContext({ sessionId: sessionId });
@@ -10,7 +11,7 @@ const runNotificationHandler = async (sessionId: string): Promise<AppContext> =>
 	return context;
 };
 
-describe('notificationHandler', function() {
+describe('notificationHandler', () => {
 
 	beforeAll(async () => {
 		await beforeAllDb('notificationHandler');
@@ -24,7 +25,7 @@ describe('notificationHandler', function() {
 		await beforeEachDb();
 	});
 
-	test('should check admin password', async function() {
+	test('should check admin password', async () => {
 		const r = await createUserAndSession(1, true);
 		const session = r.session;
 		let admin = r.user;
@@ -37,7 +38,7 @@ describe('notificationHandler', function() {
 		admin = await models().user().save({
 			id: admin.id,
 			email: defaultAdminEmail,
-			password: defaultAdminPassword,
+			password: config().defaultAdminPassword,
 			is_admin: 1,
 			email_confirmed: 1,
 		}, { skipValidation: true });
@@ -70,12 +71,12 @@ describe('notificationHandler', function() {
 		}
 	});
 
-	test('should not check admin password for non-admin', async function() {
+	test('should not check admin password for non-admin', async () => {
 		const { session } = await createUserAndSession(1, false);
 
 		await createUserAndSession(2, true, {
 			email: defaultAdminEmail,
-			password: defaultAdminPassword,
+			password: config().defaultAdminPassword,
 		});
 
 		await runNotificationHandler(session.id);
@@ -84,7 +85,7 @@ describe('notificationHandler', function() {
 		expect(notifications.length).toBe(0);
 	});
 
-	test('should display a banner if the account is disabled', async function() {
+	test('should display a banner if the account is disabled', async () => {
 		const { session, user } = await createUserAndSession(1);
 
 		await models().userFlag().add(user.id, UserFlagType.FailedPaymentFinal);
@@ -94,8 +95,9 @@ describe('notificationHandler', function() {
 		expect(ctx.joplin.notifications.find(v => v.id === 'accountDisabled')).toBeTruthy();
 	});
 
-	test('should display a banner if the email is not confirmed', async function() {
+	test('should display a banner if the email is not confirmed', async () => {
 		const { session, user } = await createUserAndSession(1);
+		await models().user().save({ id: user.id, email_confirmed: 0 });
 
 		{
 			const ctx = await runNotificationHandler(session.id);

@@ -1,22 +1,25 @@
 import { PluginStates } from '../reducer';
-import { ContentScriptType, ContentScriptContext, PostMessageHandler } from '../api/types';
-import { dirname } from '@joplin/renderer/pathUtils';
+import { ContentScriptType, ContentScriptContext, PostMessageHandler, ContentScriptModule } from '../api/types';
+import { dirname } from '@joplin/utils/path';
 import shim from '../../../shim';
-import Logger from '../../../Logger';
+import Logger from '@joplin/utils/Logger';
 import PluginService from '../PluginService';
 
 const logger = Logger.create('loadContentScripts');
 
 export interface ExtraContentScript {
 	id: string;
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- module is a ContentScriptModule extended at runtime with CodeMirror v5/v6/markdown-it specific fields (codeMirrorResources, codeMirrorOptions, plugin); narrowing forces casts at every consumer
 	module: any;
 	assetPath: string;
+	pluginId: string;
 }
 
 function postMessageHandler(pluginId: string, scriptType: ContentScriptType, contentScriptId: string): PostMessageHandler {
-	return (message: any) => {
+	return async (message: unknown) => {
 		if (scriptType === ContentScriptType.MarkdownItPlugin) {
 			logger.error('context.postMessage is not available to renderer content scripts');
+			return undefined;
 		} else {
 			const plugin = PluginService.instance().pluginById(pluginId);
 			return plugin.emitContentScriptMessage(contentScriptId, message);
@@ -53,7 +56,7 @@ function loadContentScripts(plugins: PluginStates, scriptType: ContentScriptType
 					postMessage: postMessageHandler(pluginId, scriptType, contentScript.id),
 				};
 
-				const loadedModule = module.default(context);
+				const loadedModule = module.default(context) as ContentScriptModule & { codeMirrorResources?: unknown; codeMirrorOptions?: unknown };
 
 				if (!loadedModule.plugin && !loadedModule.codeMirrorResources && !loadedModule.codeMirrorOptions) throw new Error(`Content script must export a "plugin" key or a list of CodeMirror assets or define a CodeMirror option: Plugin: ${pluginId}: Script: ${contentScript.id}`);
 
@@ -61,6 +64,7 @@ function loadContentScripts(plugins: PluginStates, scriptType: ContentScriptType
 					id: contentScript.id,
 					module: loadedModule,
 					assetPath: dirname(contentScript.path),
+					pluginId,
 				});
 			} catch (error) {
 				// This function must not throw as doing so would crash the

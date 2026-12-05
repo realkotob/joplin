@@ -1,14 +1,16 @@
-import Logger from './Logger';
+import Logger, { LoggerWrapper } from '@joplin/utils/Logger';
 import shim from './shim';
-import BaseItem from './models/BaseItem';
+import BaseItem, { RemoteItemMetadata } from './models/BaseItem';
 import time from './time';
 
-const { isHidden } = require('./path-utils');
+import { isHidden } from './path-utils';
 import JoplinError from './JoplinError';
 import { Lock, LockClientType, LockType } from './services/synchronizer/LockHandler';
-const ArrayUtils = require('./ArrayUtils');
+import * as ArrayUtils from './ArrayUtils';
+import Setting from './models/Setting';
+import SyncTargetRegistry from './SyncTargetRegistry';
 const { sprintf } = require('sprintf-js');
-const Mutex = require('async-mutex').Mutex;
+import { Mutex } from 'async-mutex';
 
 const logger = Logger.create('FileApi');
 
@@ -22,6 +24,7 @@ export interface RemoteItem {
 	path?: string;
 	type_?: number;
 	isDeleted?: boolean;
+	isDir?: boolean;
 
 	// This the time when the file was created on the server. It is used for
 	// example for the locking mechanim or any file that's not an actual Joplin
@@ -38,18 +41,42 @@ export interface RemoteItem {
 export interface PaginatedList {
 	items: RemoteItem[];
 	hasMore: boolean;
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Sync context shape varies by driver (timestamp, files cache, deltaToken, etc.); used opaquely by the file-api
 	context: any;
 }
 
-function requestCanBeRepeated(error: any) {
+export const isLocalServer = (url: string) => {
+	const regex = /^(https?:\/\/)?(localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d{1,5})?(\/.*)?$/i;
+	return regex.test(url);
+};
+
+// The enhanced basic delta algorithm detects incoming changes based on both timestamp increases and decreases, which resolves issues where an external
+// service is syncing to the sync target directory at the same time as Joplin. Change detection is still limited by the precision of the modified timestamp
+// of the filesystem in use, but at worst this would mean that if 2 Joplin clients synced a conflicting change to the same note within 2 seconds, the incoming
+// change may get ignored (but this is a limitation of the normal basic algorithm as well). However, with the enhanced algorithm, the timing of syncs made by
+// an external sync service are irrelevant, providing the service is set to sync the modified time of files it syncs
+export const enableEnhancedBasicDeltaAlgorithm = () => {
+	if (Setting.value('sync.target') === SyncTargetRegistry.nameToId('filesystem')) {
+		return true;
+	} else if (Setting.value('sync.target') === SyncTargetRegistry.nameToId('webdav')) {
+		return isLocalServer(Setting.value('sync.6.path'));
+	} else {
+		return false;
+	}
+};
+
+function requestCanBeRepeated(error: { code?: string | number } | null) {
 	const errorCode = typeof error === 'object' && error.code ? error.code : null;
 
-	// Unauthorized error - means username or password is incorrect or other
+	// Unauthorized/forbidden error - means username or password is incorrect or other
 	// permission issue, which won't be fixed by repeating the request.
-	if (errorCode === 403) return false;
+	if (errorCode === 403 || errorCode === 401) return false;
 
-	// The target is explicitely rejecting the item so repeating wouldn't make a difference.
-	if (errorCode === 'rejectedByTarget') return false;
+	// The target is explicitly rejecting the item so repeating wouldn't make a difference.
+	if (errorCode === 'rejectedByTarget' || errorCode === 'isReadOnly') return false;
+
+	// The target doesn't support this route
+	if (errorCode === 'methodNotSupported') return false;
 
 	// We don't repeat failSafe errors because it's an indication of an issue at the
 	// server-level issue which usually cannot be fixed by repeating the request.
@@ -60,7 +87,7 @@ function requestCanBeRepeated(error: any) {
 	return true;
 }
 
-async function tryAndRepeat(fn: Function, count: number) {
+async function tryAndRepeat<T>(fn: ()=> Promise<T> | T, count: number): Promise<T> {
 	let retryCount = 0;
 
 	// Don't use internal fetch retry mechanim since we
@@ -86,9 +113,48 @@ async function tryAndRepeat(fn: Function, count: number) {
 	}
 }
 
+export interface DeltaOptions {
+	allItemIdsHandler(): Promise<string[]>;
+	allItemMetadataHandler(): Promise<Map<string, RemoteItemMetadata>>;
+	logger?: LoggerWrapper;
+	wipeOutFailSafe: boolean;
+}
+
+export enum GetOptionsTarget {
+	String = 'string',
+	File = 'file',
+}
+
+export interface GetOptions {
+	target?: GetOptionsTarget;
+	path?: string;
+	encoding?: string;
+
+	source?: string;
+}
+
+export interface PutOptions {
+	path?: string;
+	source?: string;
+}
+
+export interface ListOptions {
+	includeHidden?: boolean;
+	includeDirs?: boolean;
+	syncItemsOnly?: boolean;
+	context?: { cursor?: string } | null;
+}
+
+export interface ItemStat {
+	path: string;
+	updated_time: number;
+	isDir: boolean;
+}
+
 class FileApi {
 
-	private baseDir_: any;
+	private baseDir_: string | (()=> string);
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Each FileApi driver (joplinServer, onedrive, webdav, memory, local) has a distinct structural shape; narrowing here would force a union across many implementations
 	private driver_: any;
 	private logger_: Logger = new Logger();
 	private syncTargetId_: number = null;
@@ -99,13 +165,14 @@ class FileApi {
 	private remoteDateMutex_ = new Mutex();
 	private initialized_ = false;
 
-	constructor(baseDir: string | Function, driver: any) {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- See driver_ above
+	public constructor(baseDir: string | (()=> string), driver: any) {
 		this.baseDir_ = baseDir;
 		this.driver_ = driver;
 		this.driver_.fileApi_ = this;
 	}
 
-	async initialize() {
+	public async initialize() {
 		if (this.initialized_) return;
 		this.initialized_ = true;
 		if (this.driver_.initialize) return this.driver_.initialize(this.fullPath(''));
@@ -117,9 +184,15 @@ class FileApi {
 		return !!this.driver().supportsMultiPut;
 	}
 
+	// This can be true if the driver implements deleting multiple items at once. Will
+	// probably only be supported by Joplin Server.
+	public get supportsMultiDelete(): boolean {
+		return !!this.driver().supportsMultiDelete;
+	}
+
 	// This can be true when the sync target timestamps (updated_time) provided
 	// in the delta call are guaranteed to be accurate. That requires
-	// explicitely setting the timestamp, which is not done anymore on any sync
+	// explicitly setting the timestamp, which is not done anymore on any sync
 	// target as it wasn't accurate (for example, the file system can't be
 	// relied on, and even OneDrive for some reason doesn't guarantee that the
 	// timestamp you set is what you get back).
@@ -135,7 +208,7 @@ class FileApi {
 		return !!this.driver().supportsLocks;
 	}
 
-	async fetchRemoteDateOffset_() {
+	private async fetchRemoteDateOffset_() {
 		const tempFile = `${this.tempDirName()}/timeCheck${Math.round(Math.random() * 1000000)}.txt`;
 		const startTime = Date.now();
 		await this.put(tempFile, 'timeCheck');
@@ -161,7 +234,7 @@ class FileApi {
 
 	// Approximates the current time on the sync target. It caches the time offset to
 	// improve performance.
-	async remoteDate() {
+	public async remoteDate() {
 		const shouldSyncTime = () => {
 			return !this.remoteDateNextCheckTime_ || Date.now() > this.remoteDateNextCheckTime_;
 		};
@@ -193,60 +266,60 @@ class FileApi {
 	// Ideally all requests repeating should be done at the FileApi level to remove duplicate code in the drivers, but
 	// historically some drivers (eg. OneDrive) are already handling request repeating, so this is optional, per driver,
 	// and it defaults to no repeating.
-	requestRepeatCount() {
+	public requestRepeatCount() {
 		if (this.requestRepeatCount_ !== null) return this.requestRepeatCount_;
 		if (this.driver_.requestRepeatCount) return this.driver_.requestRepeatCount();
 		return 0;
 	}
 
-	lastRequests() {
+	public lastRequests() {
 		return this.driver_.lastRequests ? this.driver_.lastRequests() : [];
 	}
 
-	clearLastRequests() {
+	public clearLastRequests() {
 		if (this.driver_.clearLastRequests) this.driver_.clearLastRequests();
 	}
 
-	baseDir() {
+	public baseDir() {
 		return typeof this.baseDir_ === 'function' ? this.baseDir_() : this.baseDir_;
 	}
 
-	tempDirName() {
+	public tempDirName() {
 		if (this.tempDirName_ === null) throw Error('Temp dir not set!');
 		return this.tempDirName_;
 	}
 
-	setTempDirName(v: string) {
+	public setTempDirName(v: string) {
 		this.tempDirName_ = v;
 	}
 
-	fsDriver() {
+	public fsDriver() {
 		return shim.fsDriver();
 	}
 
-	driver() {
+	public driver() {
 		return this.driver_;
 	}
 
-	setSyncTargetId(v: number) {
+	public setSyncTargetId(v: number) {
 		this.syncTargetId_ = v;
 	}
 
-	syncTargetId() {
+	public syncTargetId() {
 		if (this.syncTargetId_ === null) throw new Error('syncTargetId has not been set!!');
 		return this.syncTargetId_;
 	}
 
-	setLogger(l: Logger) {
+	public setLogger(l: Logger) {
 		if (!l) l = new Logger();
 		this.logger_ = l;
 	}
 
-	logger() {
+	public logger() {
 		return this.logger_;
 	}
 
-	fullPath(path: string) {
+	public fullPath(path: string) {
 		const output = [];
 		if (this.baseDir()) output.push(this.baseDir());
 		if (path) output.push(path);
@@ -254,8 +327,7 @@ class FileApi {
 	}
 
 	// DRIVER MUST RETURN PATHS RELATIVE TO `path`
-	// eslint-disable-next-line no-unused-vars, @typescript-eslint/no-unused-vars
-	public async list(path = '', options: any = null): Promise<PaginatedList> {
+	public async list(path = '', options: ListOptions = null): Promise<PaginatedList> {
 		if (!options) options = {};
 		if (!('includeHidden' in options)) options.includeHidden = false;
 		if (!('context' in options)) options.context = null;
@@ -275,29 +347,29 @@ class FileApi {
 		}
 
 		if (!options.includeDirs) {
-			result.items = result.items.filter((f: any) => !f.isDir);
+			result.items = result.items.filter(f => !f.isDir);
 		}
 
 		if (options.syncItemsOnly) {
-			result.items = result.items.filter((f: any) => !f.isDir && BaseItem.isSystemPath(f.path));
+			result.items = result.items.filter(f => !f.isDir && BaseItem.isSystemPath(f.path));
 		}
 
 		return result;
 	}
 
-	// Deprectated
-	setTimestamp(path: string, timestampMs: number) {
+	// Deprecated
+	public setTimestamp(path: string, timestampMs: number) {
 		logger.debug(`setTimestamp ${this.fullPath(path)}`);
 		return tryAndRepeat(() => this.driver_.setTimestamp(this.fullPath(path), timestampMs), this.requestRepeatCount());
 		// return this.driver_.setTimestamp(this.fullPath(path), timestampMs);
 	}
 
-	mkdir(path: string) {
+	public mkdir(path: string) {
 		logger.debug(`mkdir ${this.fullPath(path)}`);
 		return tryAndRepeat(() => this.driver_.mkdir(this.fullPath(path)), this.requestRepeatCount());
 	}
 
-	async stat(path: string) {
+	public async stat(path: string): Promise<ItemStat> {
 		logger.debug(`stat ${this.fullPath(path)}`);
 
 		const output = await tryAndRepeat(() => this.driver_.stat(this.fullPath(path)), this.requestRepeatCount());
@@ -308,14 +380,14 @@ class FileApi {
 	}
 
 	// Returns UTF-8 encoded string by default, or a Response if `options.target = 'file'`
-	get(path: string, options: any = null) {
+	public get(path: string, options: GetOptions = null) {
 		if (!options) options = {};
 		if (!options.encoding) options.encoding = 'utf8';
 		logger.debug(`get ${this.fullPath(path)}`);
 		return tryAndRepeat(() => this.driver_.get(this.fullPath(path), options), this.requestRepeatCount());
 	}
 
-	async put(path: string, content: any, options: any = null) {
+	public async put(path: string, content: string | Buffer | null, options: PutOptions = null) {
 		logger.debug(`put ${this.fullPath(path)}`, options);
 
 		if (options && options.source === 'file') {
@@ -325,32 +397,37 @@ class FileApi {
 		return tryAndRepeat(() => this.driver_.put(this.fullPath(path), content, options), this.requestRepeatCount());
 	}
 
-	public async multiPut(items: MultiPutItem[], options: any = null) {
+	public async multiPut(items: MultiPutItem[], options: { source?: string } = null) {
 		if (!this.driver().supportsMultiPut) throw new Error('Multi PUT not supported');
 		return tryAndRepeat(() => this.driver_.multiPut(items, options), this.requestRepeatCount());
 	}
 
-	delete(path: string) {
+	public async multiDelete(paths: string[]) {
+		if (!this.supportsMultiDelete) throw new Error('Multi DELETE not supported');
+		return tryAndRepeat(() => this.driver_.multiDelete(paths), this.requestRepeatCount());
+	}
+
+	public delete(path: string) {
 		logger.debug(`delete ${this.fullPath(path)}`);
 		return tryAndRepeat(() => this.driver_.delete(this.fullPath(path)), this.requestRepeatCount());
 	}
 
-	// Deprectated
-	move(oldPath: string, newPath: string) {
+	// Deprecated
+	public move(oldPath: string, newPath: string) {
 		logger.debug(`move ${this.fullPath(oldPath)} => ${this.fullPath(newPath)}`);
 		return tryAndRepeat(() => this.driver_.move(this.fullPath(oldPath), this.fullPath(newPath)), this.requestRepeatCount());
 	}
 
-	// Deprectated
-	format() {
+	// Deprecated
+	public format() {
 		return tryAndRepeat(() => this.driver_.format(), this.requestRepeatCount());
 	}
 
-	clearRoot() {
+	public clearRoot() {
 		return tryAndRepeat(() => this.driver_.clearRoot(this.baseDir()), this.requestRepeatCount());
 	}
 
-	delta(path: string, options: any = null) {
+	public delta(path: string, options: DeltaOptions|null = null): Promise<PaginatedList> {
 		logger.debug(`delta ${this.fullPath(path)}`);
 		return tryAndRepeat(() => this.driver_.delta(this.fullPath(path), options), this.requestRepeatCount());
 	}
@@ -372,8 +449,16 @@ class FileApi {
 
 }
 
-function basicDeltaContextFromOptions_(options: any) {
-	const output: any = {
+interface BasicDeltaContext {
+	timestamp: number;
+	filesAtTimestamp: string[];
+	statsCache: ItemStat[] | null;
+	statIdsCache: string[] | null;
+	deletedItemsProcessed: boolean;
+}
+
+function basicDeltaContextFromOptions_(options: DeltaOptions & { context?: Partial<BasicDeltaContext> }) {
+	const output: BasicDeltaContext = {
 		timestamp: 0,
 		filesAtTimestamp: [],
 		statsCache: null,
@@ -397,9 +482,10 @@ function basicDeltaContextFromOptions_(options: any) {
 // This is the basic delta algorithm, which can be used in case the cloud service does not have
 // a built-in delta API. OneDrive and Dropbox have one for example, but Nextcloud and obviously
 // the file system do not.
-async function basicDelta(path: string, getDirStatFn: Function, options: any) {
+async function basicDelta(path: string, getDirStatFn: (path: string)=> ItemStat[] | Promise<ItemStat[]>, options: DeltaOptions) {
 	const outputLimit = 50;
-	const itemIds = await options.allItemIdsHandler();
+	const itemIds: string[] = await options.allItemIdsHandler();
+
 	if (!Array.isArray(itemIds)) throw new Error('Delta API not supported - local IDs must be provided');
 
 	const logger = options && options.logger ? options.logger : new Logger();
@@ -422,21 +508,31 @@ async function basicDelta(path: string, getDirStatFn: Function, options: any) {
 	// Stats are cached until all items have been processed (until hasMore is false)
 	if (newContext.statsCache === null) {
 		newContext.statsCache = await getDirStatFn(path);
-		newContext.statsCache.sort(function(a: any, b: any) {
-			return a.updated_time - b.updated_time;
-		});
-		newContext.statIdsCache = newContext.statsCache.filter((item: any) => BaseItem.isSystemPath(item.path)).map((item: any) => BaseItem.pathToId(item.path));
+		newContext.statsCache.sort((a, b) => a.updated_time - b.updated_time);
+		newContext.statIdsCache = newContext.statsCache.filter(item => BaseItem.isSystemPath(item.path)).map(item => BaseItem.pathToId(item.path));
 		newContext.statIdsCache.sort(); // Items must be sorted to use binary search below
 	}
 
-	let output = [];
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Mixed array of ItemStat (sync items) and { path; isDeleted } (deleted items) returned to the sync engine
+	let output: any[] = [];
 
+	// When the ignored count is non-zero, this means valid sync items were removed from the target at some point and are now excluded from the sync,
+	// either due to manual sync target modification, restoration of a backup to the sync target, or a temporary blip where the sync target provider
+	// reported incorrect information for a stat listing, e.g. https://discourse.joplinapp.org/t/sync-randomly-deleted-all-notes-on-just-one-device/50593
 	const updateReport = {
 		timestamp: context.timestamp,
 		older: 0,
 		newer: 0,
 		equal: 0,
+		ignored: 0,
 	};
+	const itemIdSet = new Set(itemIds);
+
+	let remoteItemMetadata: Map<string, RemoteItemMetadata>;
+
+	if (enableEnhancedBasicDeltaAlgorithm()) {
+		remoteItemMetadata = await options.allItemMetadataHandler();
+	}
 
 	// Find out which files have been changed since the last time. Note that we keep
 	// both the timestamp of the most recent change, *and* the items that exactly match
@@ -451,33 +547,80 @@ async function basicDelta(path: string, getDirStatFn: Function, options: any) {
 		const stat = newContext.statsCache[i];
 
 		if (stat.isDir) continue;
+		if (!BaseItem.isSystemPath(stat.path)) continue;
 
-		if (stat.updated_time < context.timestamp) {
-			updateReport.older++;
-			continue;
-		}
+		let lastRemoteItemUpdatedTime = 0;
+		const itemId = BaseItem.pathToId(stat.path);
 
-		// Special case for items that exactly match the timestamp
-		if (stat.updated_time === context.timestamp) {
-			if (context.filesAtTimestamp.indexOf(stat.path) >= 0) {
-				updateReport.equal++;
+		if (enableEnhancedBasicDeltaAlgorithm()) {
+			const metadata = remoteItemMetadata.get(itemId);
+
+			if (metadata) {
+				// Check if update is needed
+				lastRemoteItemUpdatedTime = metadata.updated_time;
+
+				if (stat.updated_time === lastRemoteItemUpdatedTime) {
+					// Item has already been synced and is up to date
+					updateReport.equal++;
+					continue;
+				}
+
+				if (stat.updated_time < lastRemoteItemUpdatedTime) {
+					updateReport.older++;
+				}
+
+				if (stat.updated_time > lastRemoteItemUpdatedTime) {
+					updateReport.newer++;
+				}
+			} else {
+				// Item needs to be created locally
+				updateReport.newer++;
+			}
+
+			output.push(stat);
+		} else {
+			if (stat.updated_time < context.timestamp) {
+				if (itemIdSet.has(itemId)) {
+					updateReport.older++;
+				} else {
+					updateReport.ignored++;
+				}
 				continue;
 			}
-		}
 
-		if (stat.updated_time > newContext.timestamp) {
-			newContext.timestamp = stat.updated_time;
-			newContext.filesAtTimestamp = [];
-			updateReport.newer++;
-		}
+			// Special case for items that exactly match the timestamp
+			if (stat.updated_time === context.timestamp) {
+				if (context.filesAtTimestamp.indexOf(stat.path) >= 0) {
+					if (itemIdSet.has(itemId)) {
+						updateReport.equal++;
+					} else {
+						updateReport.ignored++;
+					}
+					continue;
+				}
+			}
 
-		newContext.filesAtTimestamp.push(stat.path);
-		output.push(stat);
+			if (stat.updated_time > newContext.timestamp) {
+				newContext.timestamp = stat.updated_time;
+				newContext.filesAtTimestamp = [];
+				updateReport.newer++;
+			}
+
+			newContext.filesAtTimestamp.push(stat.path);
+			output.push(stat);
+		}
 
 		if (output.length >= outputLimit) break;
 	}
 
-	logger.info(`BasicDelta: Report: ${JSON.stringify(updateReport)}`);
+	if (enableEnhancedBasicDeltaAlgorithm()) {
+		// context.timestamp and filesAtTimestamp are not required when syncing based on any timestamp changes, but should be updated for backwards compatibility
+		newContext.timestamp = time.unixMs();
+		newContext.filesAtTimestamp = [];
+		logger.info(`BasicDelta (enhanced): Report: ${JSON.stringify(updateReport)}`);
+	} else {
+		logger.info(`BasicDelta: Report: ${JSON.stringify(updateReport)}`);
+	}
 
 	if (!newContext.deletedItemsProcessed) {
 		// Find out which items have been deleted on the sync target by comparing the items

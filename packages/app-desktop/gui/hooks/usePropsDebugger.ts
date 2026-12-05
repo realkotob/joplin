@@ -4,8 +4,8 @@
 
 import useEffectDebugger from './useEffectDebugger';
 
-export default function usePropsDebugger(props: any) {
-	const dependencies: any[] = [];
+export default function usePropsDebugger(props: Record<string, unknown>) {
+	const dependencies: unknown[] = [];
 	const dependencyNames: string[] = [];
 
 	for (const k in props) {

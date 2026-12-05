@@ -1,36 +1,36 @@
-const { BaseCommand } = require('./base-command.js');
+import BaseCommand from './base-command';
 import { reg } from '@joplin/lib/registry';
 import Note from '@joplin/lib/models/Note';
 import uuid from '@joplin/lib/uuid';
 import populateDatabase from '@joplin/lib/services/debug/populateDatabase';
 import { readCredentialFile } from '@joplin/lib/utils/credentialFiles';
-import JoplinServerApi from '@joplin/lib/JoplinServerApi';
+import JoplinServerApi, { Session } from '@joplin/lib/JoplinServerApi';
 
-function randomElement(array: any[]): any {
+function randomElement<T>(array: T[]): T | null {
 	if (!array.length) return null;
 	return array[Math.floor(Math.random() * array.length)];
 }
 
-function itemCount(args: any) {
+function itemCount(args: { arg0: string }) {
 	const count = Number(args.arg0);
 	if (!count || isNaN(count)) throw new Error('Note count must be specified');
 	return count;
 }
 
 class Command extends BaseCommand {
-	usage() {
+	public usage() {
 		return 'testing <command> [arg0]';
 	}
 
-	description() {
+	public description() {
 		return 'testing';
 	}
 
-	enabled() {
+	public enabled() {
 		return false;
 	}
 
-	options(): any[] {
+	public options(): [string, string][] {
 		return [
 			['--folder-count <count>', 'Folders to create'],
 			['--note-count <count>', 'Notes to create'],
@@ -40,7 +40,7 @@ class Command extends BaseCommand {
 		];
 	}
 
-	async action(args: any) {
+	public async action(args: { command: string; arg0: string; options: { 'folder-count'?: number; 'note-count'?: number; 'tag-count'?: number; 'tags-per-note'?: number; silent?: number } }) {
 		const { command, options } = args;
 
 		if (command === 'populate') {
@@ -53,7 +53,7 @@ class Command extends BaseCommand {
 			});
 		}
 
-		const promises: any[] = [];
+		const promises: Promise<unknown>[] = [];
 
 		if (command === 'createRandomNotes') {
 			const noteCount = itemCount(args);
@@ -85,7 +85,7 @@ class Command extends BaseCommand {
 
 			for (let i = 0; i < noteCount; i++) {
 				const noteId = randomElement(noteIds);
-				promises.push(Note.delete(noteId));
+				promises.push(Note.delete(noteId, { sourceDescription: 'command-testing' }));
 			}
 		}
 
@@ -102,6 +102,8 @@ class Command extends BaseCommand {
 				userContentBaseUrl: () => joplinServerAuth.userContentBaseUrl,
 				username: () => joplinServerAuth.email,
 				password: () => joplinServerAuth.password,
+				apiKey: () => '',
+				session: (): Session => null,
 			});
 
 			const apiPut = async () => {
@@ -118,6 +120,7 @@ class Command extends BaseCommand {
 			}
 			await Promise.all(promises);
 
+			// eslint-disable-next-line no-console
 			console.info(await api.exec('GET', 'api/items/root:/testing:'));
 		}
 

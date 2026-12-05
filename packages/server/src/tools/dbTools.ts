@@ -1,17 +1,32 @@
 import { connectDb, disconnectDb, migrateLatest } from '../db';
 import * as fs from 'fs-extra';
 import { DatabaseConfig } from '../utils/types';
+import { execCommand } from '@joplin/utils';
 
-const { execCommand } = require('@joplin/tools/tool-utils');
 
 export interface CreateDbOptions {
 	dropIfExists?: boolean;
 	autoMigrate?: boolean;
+	envValues?: Record<string, string>;
 }
 
 export interface DropDbOptions {
 	ignoreIfNotExists: boolean;
 }
+
+const getPostgresToolPath = async (name: string) => {
+	const candidates = [
+		'/opt/homebrew/opt/postgresql@16/bin',
+		'/usr/local/opt/postgresql@16/bin',
+	];
+
+	for (const candidate of candidates) {
+		const p = `${candidate}/${name}`;
+		if (await fs.pathExists(p)) return p;
+	}
+
+	return name;
+};
 
 export async function createDb(config: DatabaseConfig, options: CreateDbOptions = null) {
 	options = {
@@ -22,7 +37,7 @@ export async function createDb(config: DatabaseConfig, options: CreateDbOptions 
 
 	if (config.client === 'pg') {
 		const cmd: string[] = [
-			'createdb',
+			await getPostgresToolPath('createdb'),
 			'--host', config.host,
 			'--port', config.port.toString(),
 			'--username', config.user,
@@ -33,7 +48,7 @@ export async function createDb(config: DatabaseConfig, options: CreateDbOptions 
 			await dropDb(config, { ignoreIfNotExists: true });
 		}
 
-		await execCommand(cmd.join(' '), { env: { PGPASSWORD: config.password } });
+		await execCommand(cmd, { env: { PGPASSWORD: config.password }, quiet: true });
 	} else if (config.client === 'sqlite3') {
 		const filePath = config.name;
 
@@ -64,7 +79,7 @@ export async function dropDb(config: DatabaseConfig, options: DropDbOptions = nu
 
 	if (config.client === 'pg') {
 		const cmd: string[] = [
-			'dropdb',
+			await getPostgresToolPath('dropdb'),
 			'--host', config.host,
 			'--port', config.port.toString(),
 			'--username', config.user,
@@ -72,7 +87,7 @@ export async function dropDb(config: DatabaseConfig, options: DropDbOptions = nu
 		];
 
 		try {
-			await execCommand(cmd.join(' '), { env: { PGPASSWORD: config.password } });
+			await execCommand(cmd, { env: { PGPASSWORD: config.password }, quiet: true });
 		} catch (error) {
 			if (options.ignoreIfNotExists && error.message.includes('does not exist')) return;
 			throw error;

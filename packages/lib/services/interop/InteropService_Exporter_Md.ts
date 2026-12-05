@@ -4,49 +4,56 @@ import shim from '../../shim';
 import markdownUtils from '../../markdownUtils';
 import Folder from '../../models/Folder';
 import Note from '../../models/Note';
-import { NoteEntity, ResourceEntity } from '../database/types';
-import { basename, dirname, friendlySafeFilename } from '../../path-utils';
+import { FolderEntity, NoteEntity, ResourceEntity } from '../database/types';
+import { basename, dirname, friendlySafeFilename, safeFilename } from '../../path-utils';
 import { MarkupToHtml } from '@joplin/renderer';
 
 export default class InteropService_Exporter_Md extends InteropService_Exporter_Base {
 
-	private destDir_: string;
+	protected destDir_: string;
 	private resourceDir_: string;
 	private createdDirs_: string[];
+	private folderPaths_: Map<string, string>;
 
-	async init(destDir: string) {
+	public async init(destDir: string) {
 		this.destDir_ = destDir;
 		this.resourceDir_ = destDir ? `${destDir}/_resources` : null;
 		this.createdDirs_ = [];
+		this.folderPaths_ = new Map();
 
 		await shim.fsDriver().mkdir(this.destDir_);
 		await shim.fsDriver().mkdir(this.resourceDir_);
 	}
 
-	async makeDirPath_(item: any, pathPart: string = null, findUniqueFilename: boolean = true) {
+	protected async makeDirPath_(item: NoteEntity | FolderEntity, pathPart: string = null) {
 		let output = '';
+		let current: NoteEntity | FolderEntity | null = item;
 		while (true) {
-			if (item.type_ === BaseModel.TYPE_FOLDER) {
+			if (current.type_ === BaseModel.TYPE_FOLDER) {
 				if (pathPart) {
 					output = `${pathPart}/${output}`;
 				} else {
-					output = `${friendlySafeFilename(item.title, null)}/${output}`;
-					if (findUniqueFilename) output = await shim.fsDriver().findUniqueFilename(output, null, true);
+					let folderName = this.folderPaths_.get(current.id);
+					if (!folderName) {
+						folderName = friendlySafeFilename(current.title, null);
+						this.addTitleTruncationWarning_(current, folderName);
+					}
+					output = `${folderName}/${output}`;
 				}
 			}
-			if (!item.parent_id) return output;
-			item = await Folder.load(item.parent_id);
+			if (!current.parent_id) return output;
+			current = await Folder.load(current.parent_id);
 		}
 	}
 
-	async relaceLinkedItemIdsByRelativePaths_(item: any) {
+	private async replaceLinkedItemIdsByRelativePaths_(item: NoteEntity) {
 		const relativePathToRoot = await this.makeDirPath_(item, '..');
 
 		const newBody = await this.replaceResourceIdsByRelativePaths_(item.body, relativePathToRoot);
 		return await this.replaceNoteIdsByRelativePaths_(newBody, relativePathToRoot);
 	}
 
-	async replaceResourceIdsByRelativePaths_(noteBody: string, relativePathToRoot: string) {
+	private async replaceResourceIdsByRelativePaths_(noteBody: string, relativePathToRoot: string) {
 		const linkedResourceIds = await Note.linkedResourceIds(noteBody);
 		const resourcePaths = this.context() && this.context().destResourcePaths ? this.context().destResourcePaths : {};
 
@@ -56,7 +63,7 @@ export default class InteropService_Exporter_Md extends InteropService_Exporter_
 		return await this.replaceItemIdsByRelativePaths_(noteBody, linkedResourceIds, resourcePaths, createRelativePath);
 	}
 
-	async replaceNoteIdsByRelativePaths_(noteBody: string, relativePathToRoot: string) {
+	private async replaceNoteIdsByRelativePaths_(noteBody: string, relativePathToRoot: string) {
 		const linkedNoteIds = await Note.linkedNoteIds(noteBody);
 		const notePaths = this.context() && this.context().notePaths ? this.context().notePaths : {};
 
@@ -66,22 +73,46 @@ export default class InteropService_Exporter_Md extends InteropService_Exporter_
 		return await this.replaceItemIdsByRelativePaths_(noteBody, linkedNoteIds, notePaths, createRelativePath);
 	}
 
-	async replaceItemIdsByRelativePaths_(noteBody: string, linkedItemIds: string[], paths: any, fn_createRelativePath: Function) {
+	private async replaceItemIdsByRelativePaths_(noteBody: string, linkedItemIds: string[], paths: Record<string, string>, fn_createRelativePath: (path: string)=> string) {
 		let newBody = noteBody;
 
 		for (let i = 0; i < linkedItemIds.length; i++) {
 			const id = linkedItemIds[i];
-			const itemPath = fn_createRelativePath(paths[id]);
-			newBody = newBody.replace(new RegExp(`:/${id}`, 'g'), itemPath);
+			const exportedPath = paths[id];
+			if (!exportedPath) continue;
+			const itemPath = fn_createRelativePath(exportedPath);
+			newBody = newBody.replace(new RegExp(`:/${id}`, 'g'), markdownUtils.escapeLinkUrl(itemPath));
 		}
 
 		return newBody;
 	}
 
-	async prepareForProcessingItemType(itemType: number, itemsToExport: any[]) {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Mirror of InteropService.itemsToExport — { type, itemOrId } with itemOrId being either an id or a partially-loaded entity
+	public async prepareForProcessingItemType(itemType: number, itemsToExport: any[]) {
+		if (itemType === BaseModel.TYPE_FOLDER) {
+			const namesByParent: Record<string, string[]> = {};
+			// Pre-compute unique folder names grouped by parent, so that folders whose titles sanitise to the same name get distinct export paths
+			for (let i = 0; i < itemsToExport.length; i++) {
+				if (itemsToExport[i].type !== itemType) continue;
+				const itemOrId = itemsToExport[i].itemOrId;
+				const folder = typeof itemOrId === 'object' ? itemOrId : await Folder.load(itemOrId);
+				if (!folder) continue;
+
+				const parentId = folder.parent_id || '';
+				if (!namesByParent[parentId]) namesByParent[parentId] = [];
+				const safeName = friendlySafeFilename(folder.title, null);
+				const fullPath = shim.fsDriver().resolve(this.destDir_, safeName);
+				const uniquePath = await shim.fsDriver().findUniqueFilename(fullPath, namesByParent[parentId], true);
+				const uniqueName = basename(uniquePath);
+				this.addTitleTruncationWarning_(folder, uniqueName);
+				namesByParent[parentId].push(uniquePath);
+				this.folderPaths_.set(folder.id, uniqueName);
+			}
+		}
+
 		if (itemType === BaseModel.TYPE_NOTE) {
 			// Create unique file path for the note
-			const context: any = {
+			const context: { notePaths: Record<string, string> } = {
 				notePaths: {},
 			};
 			for (let i = 0; i < itemsToExport.length; i++) {
@@ -95,14 +126,15 @@ export default class InteropService_Exporter_Md extends InteropService_Exporter_
 				if (!note) continue;
 
 				const ext = note.markup_language === MarkupToHtml.MARKUP_LANGUAGE_HTML ? 'html' : 'md';
-				let notePath = `${await this.makeDirPath_(note, null, false)}${friendlySafeFilename(note.title, null)}.${ext}`;
+				let notePath = `${await this.makeDirPath_(note)}${friendlySafeFilename(note.title, null)}.${ext}`;
 				notePath = await shim.fsDriver().findUniqueFilename(`${this.destDir_}/${notePath}`, Object.values(context.notePaths), true);
+				this.addTitleTruncationWarning_(note, basename(notePath));
 				context.notePaths[note.id] = notePath;
 			}
 
 			// Strip the absolute path to export dir and keep only the relative paths
 			const destDir = this.destDir_;
-			Object.keys(context.notePaths).map(function(id) {
+			Object.keys(context.notePaths).map((id) => {
 				context.notePaths[id] = context.notePaths[id].substr(destDir.length + 1);
 			});
 
@@ -114,7 +146,7 @@ export default class InteropService_Exporter_Md extends InteropService_Exporter_
 		return await Note.replaceResourceInternalToExternalLinks(await Note.serialize(modNote, ['body']));
 	}
 
-	async processItem(_itemType: number, item: any) {
+	public async processItem(_itemType: number, item: NoteEntity | FolderEntity) {
 		if ([BaseModel.TYPE_NOTE, BaseModel.TYPE_FOLDER].indexOf(item.type_) < 0) return;
 
 		if (item.type_ === BaseModel.TYPE_FOLDER) {
@@ -129,8 +161,8 @@ export default class InteropService_Exporter_Md extends InteropService_Exporter_
 			const notePaths = this.context() && this.context().notePaths ? this.context().notePaths : {};
 			const noteFilePath = `${this.destDir_}/${notePaths[item.id]}`;
 
-			const noteBody = await this.relaceLinkedItemIdsByRelativePaths_(item);
-			const modNote = Object.assign({}, item, { body: noteBody });
+			const noteBody = await this.replaceLinkedItemIdsByRelativePaths_(item);
+			const modNote = { ...item, body: noteBody };
 			const noteContent = await this.getNoteExportContent_(modNote);
 			await shim.fsDriver().mkdir(dirname(noteFilePath));
 			await shim.fsDriver().writeFile(noteFilePath, noteContent, 'utf-8');
@@ -141,7 +173,7 @@ export default class InteropService_Exporter_Md extends InteropService_Exporter_
 		let fileName = basename(filePath);
 
 		if (resource.filename) {
-			fileName = resource.filename;
+			fileName = safeFilename(resource.filename);
 		} else if (resource.title) {
 			fileName = friendlySafeFilename(resource.title, null, true);
 		}
@@ -150,7 +182,7 @@ export default class InteropService_Exporter_Md extends InteropService_Exporter_
 		return fileName;
 	}
 
-	async processResource(resource: ResourceEntity, filePath: string) {
+	public async processResource(resource: ResourceEntity, filePath: string) {
 		const context = this.context();
 		if (!context.destResourcePaths) context.destResourcePaths = {};
 
@@ -163,5 +195,5 @@ export default class InteropService_Exporter_Md extends InteropService_Exporter_
 		this.updateContext(context);
 	}
 
-	async close() {}
+	public async close() {}
 }

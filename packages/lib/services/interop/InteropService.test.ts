@@ -1,15 +1,19 @@
 import InteropService from '../../services/interop/InteropService';
-import { CustomExportContext, CustomImportContext, Module, ModuleType } from '../../services/interop/types';
+import { CustomExportContext, CustomImportContext, ExportModuleOutputFormat, ModuleType } from '../../services/interop/types';
 import shim from '../../shim';
-import { fileContentEqual, setupDatabaseAndSynchronizer, switchClient, checkThrowAsync, exportDir, supportDir } from '../../testing/test-utils';
+import { fileContentEqual, setupDatabaseAndSynchronizer, switchClient, checkThrowAsync, exportDir, supportDir, withWarningSilenced } from '../../testing/test-utils';
 import Folder from '../../models/Folder';
 import Note from '../../models/Note';
 import Tag from '../../models/Tag';
 import Resource from '../../models/Resource';
 import * as fs from 'fs-extra';
-import { NoteEntity, ResourceEntity } from '../database/types';
+import { BaseItemEntity, FolderEntity, NoteEntity, ResourceEntity } from '../database/types';
 import { ModelType } from '../../BaseModel';
-const ArrayUtils = require('../../ArrayUtils');
+import * as ArrayUtils from '../../ArrayUtils';
+import InteropService_Importer_Custom from './InteropService_Importer_Custom';
+import InteropService_Exporter_Custom from './InteropService_Exporter_Custom';
+import Module, { makeExportModule, makeImportModule } from './Module';
+import { JSDOM } from 'jsdom';
 
 async function recreateExportDir() {
 	const dir = exportDir();
@@ -17,9 +21,9 @@ async function recreateExportDir() {
 	await fs.mkdirp(dir);
 }
 
-function fieldsEqual(model1: any, model2: any, fieldNames: string[]) {
+function fieldsEqual<T extends object>(model1: T, model2: T, fieldNames: string[]) {
 	for (let i = 0; i < fieldNames.length; i++) {
-		const f = fieldNames[i];
+		const f = fieldNames[i] as keyof T;
 		expect(model1[f]).toBe(model2[f]);
 	}
 }
@@ -27,7 +31,7 @@ function fieldsEqual(model1: any, model2: any, fieldNames: string[]) {
 function memoryExportModule() {
 	interface Item {
 		type: number;
-		object: any;
+		object: unknown;
 	}
 
 	interface Resource {
@@ -47,47 +51,91 @@ function memoryExportModule() {
 		resources: [],
 	};
 
-	const module: Module = {
-		type: ModuleType.Exporter,
+	const module: Module = makeExportModule({
 		description: 'Memory Export Module',
-		format: 'memory',
+		format: ExportModuleOutputFormat.Memory,
 		fileExtensions: ['memory'],
-		isCustom: true,
+	}, () => {
+		return new InteropService_Exporter_Custom({
+			onInit: async (context: CustomExportContext) => {
+				result.destPath = context.destPath;
+			},
 
-		onInit: async (context: CustomExportContext) => {
-			result.destPath = context.destPath;
-		},
+			onProcessItem: async (_context: CustomExportContext, itemType: number, item: BaseItemEntity) => {
+				result.items.push({
+					type: itemType,
+					object: item,
+				});
+			},
 
-		onProcessItem: async (_context: CustomExportContext, itemType: number, item: any) => {
-			result.items.push({
-				type: itemType,
-				object: item,
-			});
-		},
+			onProcessResource: async (_context: CustomExportContext, resource: ResourceEntity, filePath: string) => {
+				result.resources.push({
+					filePath: filePath,
+					object: resource,
+				});
+			},
 
-		onProcessResource: async (_context: CustomExportContext, resource: any, filePath: string) => {
-			result.resources.push({
-				filePath: filePath,
-				object: resource,
-			});
-		},
-
-		onClose: async (_context: CustomExportContext) => {
-			// nothing
-		},
-	};
+			onClose: async (_context: CustomExportContext) => {
+				// nothing
+			},
+		});
+	});
 
 	return { result, module };
 }
 
-describe('services_InteropService', function() {
+const oneNoteSimpleXpsPath = () => `${supportDir}/onenote/simple-xps.one`;
+const skipByDefault = process.env.IS_CONTINUOUS_INTEGRATION ? it : it.skip;
 
-	beforeEach(async (done) => {
+describe('InteropService', () => {
+
+	const setupOneNoteDomParser = () => {
+		const jsdom = new JSDOM('<div></div>');
+		InteropService.instance().domParser = new jsdom.window.DOMParser();
+		InteropService.instance().xmlSerializer = new jsdom.window.XMLSerializer();
+	};
+
+	beforeEach(async () => {
 		await setupDatabaseAndSynchronizer(1);
 		await switchClient(1);
 		await recreateExportDir();
-		done();
 	});
+
+	skipByDefault('should import OneNote files as a top-level folder when no destination folder is passed', (async () => {
+		setupOneNoteDomParser();
+		const service = InteropService.instance();
+		const oneNoteModule = service.findModuleByFormat(ModuleType.Importer, 'one');
+		expect(oneNoteModule.isNoteArchive).toBe(true);
+
+		await withWarningSilenced(/OneNoteConverter:/, async () => {
+			await service.import({
+				path: oneNoteSimpleXpsPath(),
+				format: 'one',
+			});
+		});
+
+		expect(await Folder.loadByTitleAndParent('simple-xps', '')).toBeTruthy();
+		expect((await Note.all()).some(note => note.title === 'Printout')).toBe(true);
+	}));
+
+	// Covers the command-import.ts behavior by passing destinationFolderId directly
+	skipByDefault('should import OneNote files as a top-level folder when a destination folder is passed', (async () => {
+		setupOneNoteDomParser();
+		const service = InteropService.instance();
+		const destinationFolder = await Folder.save({ title: 'destination' });
+
+		await withWarningSilenced(/OneNoteConverter:/, async () => {
+			await service.import({
+				path: oneNoteSimpleXpsPath(),
+				format: 'one',
+				destinationFolderId: destinationFolder.id,
+			});
+		});
+
+		expect(await Folder.loadByTitleAndParent('simple-xps', '')).toBeTruthy();
+		expect(await Folder.loadByTitleAndParent('simple-xps', destinationFolder.id)).toBeFalsy();
+		expect((await Note.all()).some(note => note.title === 'Printout')).toBe(true);
+	}));
 
 	it('should export and import folders', (async () => {
 		const service = InteropService.instance();
@@ -136,8 +184,8 @@ describe('services_InteropService', function() {
 
 		await service.import({ path: filePath });
 
-		const allFolders = await Folder.all();
-		expect(allFolders.map((f: any) => f.title).sort().join(' - ')).toBe('folder - folder (1)');
+		const allFolders: FolderEntity[] = await Folder.all();
+		expect(allFolders.map(f => f.title).sort().join(' - ')).toBe('folder - folder (1)');
 	}));
 
 	it('should import folders, and only de-duplicate titles when needed', (async () => {
@@ -414,7 +462,7 @@ describe('services_InteropService', function() {
 
 		const outDir = exportDir();
 
-		await service.export({ path: outDir, format: 'md', sourceNoteIds: [note11.id, note21.id] });
+		await service.export({ path: outDir, format: ExportModuleOutputFormat.Markdown, sourceNoteIds: [note11.id, note21.id] });
 
 		// verify that the md files exist
 		expect(await shim.fsDriver().exists(`${outDir}/folder1`)).toBe(true);
@@ -439,7 +487,7 @@ describe('services_InteropService', function() {
 
 		const outDir = exportDir();
 
-		await service.export({ path: outDir, format: 'md' });
+		await service.export({ path: outDir, format: ExportModuleOutputFormat.Markdown });
 
 		expect(await shim.fsDriver().exists(`${outDir}/folder1/生活.md`)).toBe(true);
 		expect(await shim.fsDriver().exists(`${outDir}/folder1/生活-1.md`)).toBe(true);
@@ -459,7 +507,7 @@ describe('services_InteropService', function() {
 
 		await service.export({
 			path: exportDir(),
-			format: 'md',
+			format: ExportModuleOutputFormat.Markdown,
 			sourceFolderIds: [folder1.id],
 		});
 
@@ -476,7 +524,7 @@ describe('services_InteropService', function() {
 
 		await service.export({
 			path: exportDir(),
-			format: 'md',
+			format: ExportModuleOutputFormat.Markdown,
 			sourceFolderIds: [folder1.id],
 			includeConflicts: false,
 		});
@@ -488,7 +536,7 @@ describe('services_InteropService', function() {
 
 		await service.export({
 			path: exportDir(),
-			format: 'md',
+			format: ExportModuleOutputFormat.Markdown,
 			sourceFolderIds: [folder1.id],
 			includeConflicts: true,
 		});
@@ -513,27 +561,38 @@ describe('services_InteropService', function() {
 
 		const result = await service.export({
 			path: exportDir(),
-			format: 'md',
+			format: ExportModuleOutputFormat.Markdown,
 		});
 
 		expect(result.warnings.length).toBe(0);
 	}));
 
 	it('should not export certain note properties', (async () => {
-		const folder = await Folder.save({ title: 'folder' });
-		await Note.save({ title: 'note', is_shared: 1, share_id: 'someid', parent_id: folder.id });
+		const folder = await Folder.save({ title: 'folder', share_id: 'some_id', is_shared: 1 });
+		let note = await Note.save({ title: 'note', is_shared: 1, share_id: 'someid', parent_id: folder.id });
+		note = await shim.attachFileToNote(note, `${supportDir}/photo.jpg`);
+		const resourceId = (await Note.linkedResourceIds(note.body))[0];
+		await Resource.save({ id: resourceId, share_id: 'some_id', is_shared: 1 });
 
 		const service = InteropService.instance();
 		const { result, module } = memoryExportModule();
 		service.registerModule(module);
 
 		await service.export({
-			format: 'memory',
+			format: ExportModuleOutputFormat.Memory,
 		});
 
 		const exportedNote = (result.items.find(i => i.type === ModelType.Note)).object as NoteEntity;
 		expect(exportedNote.share_id).toBe('');
 		expect(exportedNote.is_shared).toBe(0);
+
+		const exportedFolder = (result.items.find(i => i.type === ModelType.Folder)).object as FolderEntity;
+		expect(exportedFolder.share_id).toBe('');
+		expect(exportedFolder.is_shared).toBe(0);
+
+		const exportedResource = (result.items.find(i => i.type === ModelType.Resource)).object as ResourceEntity;
+		expect(exportedResource.share_id).toBe('');
+		expect(exportedResource.is_shared).toBe(0);
 	}));
 
 	it('should allow registering new import modules', (async () => {
@@ -545,18 +604,19 @@ describe('services_InteropService', function() {
 			sourcePath: '',
 		};
 
-		const module: Module = {
+		const module = makeImportModule({
 			type: ModuleType.Importer,
 			description: 'Test Import Module',
 			format: 'testing',
 			fileExtensions: ['test'],
-			isCustom: true,
-
-			onExec: async (context: CustomImportContext) => {
-				result.hasBeenExecuted = true;
-				result.sourcePath = context.sourcePath;
-			},
-		};
+		}, () => {
+			return new InteropService_Importer_Custom({
+				onExec: async (context: CustomImportContext) => {
+					result.hasBeenExecuted = true;
+					result.sourcePath = context.sourcePath;
+				},
+			});
+		});
 
 		const service = InteropService.instance();
 		service.registerModule(module);
@@ -577,7 +637,14 @@ describe('services_InteropService', function() {
 
 		const filePath = `${exportDir()}/example.test`;
 
-		const result: any = {
+		const result: {
+			destPath: string;
+			itemTypes: number[];
+			items: BaseItemEntity[];
+			resources: ResourceEntity[];
+			filePaths: string[];
+			closeCalled: boolean;
+		} = {
 			destPath: '',
 			itemTypes: [],
 			items: [],
@@ -586,43 +653,44 @@ describe('services_InteropService', function() {
 			closeCalled: false,
 		};
 
-		const module: Module = {
+		const module: Module = makeExportModule({
 			type: ModuleType.Exporter,
 			description: 'Test Export Module',
-			format: 'testing',
+			format: 'testing' as ExportModuleOutputFormat,
 			fileExtensions: ['test'],
-			isCustom: true,
+		}, () => {
+			return new InteropService_Exporter_Custom({
+				onInit: async (context: CustomExportContext) => {
+					result.destPath = context.destPath;
+				},
 
-			onInit: async (context: CustomExportContext) => {
-				result.destPath = context.destPath;
-			},
+				onProcessItem: async (_context: CustomExportContext, itemType: number, item: BaseItemEntity) => {
+					result.itemTypes.push(itemType);
+					result.items.push(item);
+				},
 
-			onProcessItem: async (_context: CustomExportContext, itemType: number, item: any) => {
-				result.itemTypes.push(itemType);
-				result.items.push(item);
-			},
+				onProcessResource: async (_context: CustomExportContext, resource: ResourceEntity, filePath: string) => {
+					result.resources.push(resource);
+					result.filePaths.push(filePath);
+				},
 
-			onProcessResource: async (_context: CustomExportContext, resource: any, filePath: string) => {
-				result.resources.push(resource);
-				result.filePaths.push(filePath);
-			},
-
-			onClose: async (_context: CustomExportContext) => {
-				result.closeCalled = true;
-			},
-		};
+				onClose: async (_context: CustomExportContext) => {
+					result.closeCalled = true;
+				},
+			});
+		});
 
 		const service = InteropService.instance();
 		service.registerModule(module);
 		await service.export({
-			format: 'testing',
+			format: 'testing' as ExportModuleOutputFormat,
 			path: filePath,
 		});
 
 		expect(result.destPath).toBe(filePath);
 		expect(result.itemTypes.sort().join('_')).toBe('1_1_2_4');
 		expect(result.items.length).toBe(4);
-		expect(result.items.map((o: any) => o.title).sort().join('_')).toBe('folder1_note1_note2_photo.jpg');
+		expect(result.items.map(o => (o as NoteEntity | FolderEntity | ResourceEntity).title).sort().join('_')).toBe('folder1_note1_note2_photo.jpg');
 		expect(result.resources.length).toBe(1);
 		expect(result.resources[0].title).toBe('photo.jpg');
 		expect(result.filePaths.length).toBe(1);

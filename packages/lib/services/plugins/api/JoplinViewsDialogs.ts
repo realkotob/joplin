@@ -1,7 +1,12 @@
+/* eslint-disable multiline-comment-style */
+
 import Plugin from '../Plugin';
 import createViewHandle from '../utils/createViewHandle';
 import WebviewController, { ContainerType } from '../WebviewController';
-import { ButtonSpec, ViewHandle, DialogResult } from './types';
+import { ButtonSpec, ViewHandle, DialogResult, Toast } from './types';
+import { _ } from '../../../locale';
+import { JoplinViewsDialogs as JoplinViewsDialogsImplementation, ShowOpenDialogOptions } from '../BasePlatformImplementation';
+import { PluginStore } from '../ViewController';
 
 /**
  * Allows creating and managing dialogs. A dialog is modal window that
@@ -34,11 +39,11 @@ import { ButtonSpec, ViewHandle, DialogResult } from './types';
  */
 export default class JoplinViewsDialogs {
 
-	private store: any;
+	private store: PluginStore;
 	private plugin: Plugin;
-	private implementation_: any;
+	private implementation_: JoplinViewsDialogsImplementation;
 
-	constructor(implementation: any, plugin: Plugin, store: any) {
+	public constructor(implementation: JoplinViewsDialogsImplementation, plugin: Plugin, store: PluginStore) {
 		this.store = store;
 		this.plugin = plugin;
 		this.implementation_ = implementation;
@@ -51,14 +56,14 @@ export default class JoplinViewsDialogs {
 	/**
 	 * Creates a new dialog
 	 */
-	async create(id: string): Promise<ViewHandle> {
+	public async create(id: string): Promise<ViewHandle> {
 		if (!id) {
 			this.plugin.deprecationNotice('1.5', 'Creating a view without an ID is deprecated. To fix it, change your call to `joplin.views.dialogs.create("my-unique-id")`', true);
 			id = `${this.plugin.viewCount}`;
 		}
 
 		const handle = createViewHandle(this.plugin, id);
-		const controller = new WebviewController(handle, this.plugin.id, this.store, this.plugin.baseDir, ContainerType.Dialog);
+		const controller = new WebviewController(handle, this.plugin.id, this.store, this.plugin.baseDir, ContainerType.Dialog, null);
 		this.plugin.addViewController(controller);
 		return handle;
 	}
@@ -66,14 +71,35 @@ export default class JoplinViewsDialogs {
 	/**
 	 * Displays a message box with OK/Cancel buttons. Returns the button index that was clicked - "0" for OK and "1" for "Cancel"
 	 */
-	async showMessageBox(message: string): Promise<number> {
-		return this.implementation_.showMessageBox(message);
+	public async showMessageBox(message: string): Promise<number> {
+		return this.implementation_.showMessageBox(`${_('(In plugin: %s)', this.plugin.manifest.name)}\n\n${message}`);
+	}
+
+	/**
+	 * Displays a Toast notification in the corner of the application screen.
+	 */
+	public async showToast(toast: Toast) {
+		this.store.dispatch({
+			type: 'TOAST_SHOW',
+			value: toast,
+		});
+	}
+
+	/**
+	 * Displays a dialog to select a file or a directory. Same options and
+	 * output as
+	 * https://www.electronjs.org/docs/latest/api/dialog#dialogshowopendialogbrowserwindow-options
+	 *
+	 * <span class="platform-desktop">desktop</span>
+	 */
+	public async showOpenDialog(options: ShowOpenDialogOptions): Promise<string[] | null> {
+		return this.implementation_.showOpenDialog(options);
 	}
 
 	/**
 	 * Sets the dialog HTML content
 	 */
-	async setHtml(handle: ViewHandle, html: string) {
+	public async setHtml(handle: ViewHandle, html: string) {
 		return this.controller(handle).html = html;
 	}
 
@@ -87,15 +113,17 @@ export default class JoplinViewsDialogs {
 	/**
 	 * Sets the dialog buttons.
 	 */
-	async setButtons(handle: ViewHandle, buttons: ButtonSpec[]) {
+	public async setButtons(handle: ViewHandle, buttons: ButtonSpec[]) {
 		return this.controller(handle).buttons = buttons;
 	}
 
 	/**
-	 * Opens the dialog
+	 * Opens the dialog.
+	 *
+	 * On desktop, this closes any copies of the dialog open in different windows.
 	 */
-	async open(handle: ViewHandle): Promise<DialogResult> {
-		return this.controller(handle).open();
+	public async open(handle: ViewHandle): Promise<DialogResult> {
+		return this.controller(handle).setOpen(true);
 	}
 
 	/**
@@ -103,7 +131,7 @@ export default class JoplinViewsDialogs {
 	 * When set to false, the dialog is set to 90vw and 80vh
 	 * @default true
 	 */
-	async setFitToContent(handle: ViewHandle, status: boolean) {
+	public async setFitToContent(handle: ViewHandle, status: boolean) {
 		return this.controller(handle).fitToContent = status;
 	}
 }

@@ -1,6 +1,6 @@
 import iterateItems from './iterateItems';
 import { LayoutItem, LayoutItemDirection, tempContainerPrefix } from './types';
-import produce from 'immer';
+import { produce } from 'immer';
 import uuid from '@joplin/lib/uuid';
 import validateLayout from './validateLayout';
 
@@ -16,7 +16,7 @@ enum MovementDirection {
 	Vertical = 2,
 }
 
-function array_move(arr: any[], old_index: number, new_index: number) {
+function array_move<T>(arr: T[], old_index: number, new_index: number) {
 	arr = arr.slice();
 	if (new_index >= arr.length) {
 		let k = new_index - arr.length + 1;
@@ -80,7 +80,7 @@ function moveItem(direction: MovementDirection, layout: LayoutItem, key: string,
 		return !itemParents[item.key];
 	};
 
-	const updatedLayout = produce(layout, (draft: any) => {
+	const updatedLayout = produce(layout, (draft: LayoutItem) => {
 		iterateItems(draft, (itemIndex: number, item: LayoutItem, parent: LayoutItem) => {
 			itemParents[item.key] = parent;
 
@@ -121,7 +121,7 @@ function moveItem(direction: MovementDirection, layout: LayoutItem, key: string,
 
 						// The new container takes the size of the item it
 						// replaces.
-						const newSize: any = {};
+						const newSize: { width?: number; height?: number } = {};
 						if (direction === MovementDirection.Horizontal) {
 							if ('width' in targetChild) newSize.width = targetChild.width;
 						} else {

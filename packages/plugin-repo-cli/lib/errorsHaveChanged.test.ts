@@ -1,9 +1,10 @@
 import errorsHaveChanged from './errorsHaveChanged';
+import { ImportErrors } from './types';
 
 describe('errorsHaveChanged', () => {
 
 	test('should tell if an errors object has changed', () => {
-		const testCases = [
+		const testCases: [ImportErrors, ImportErrors, boolean][] = [
 			[
 				{
 					'one': '111',

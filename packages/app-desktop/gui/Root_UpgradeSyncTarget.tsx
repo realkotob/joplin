@@ -2,18 +2,19 @@ import * as React from 'react';
 import { useEffect } from 'react';
 import useSyncTargetUpgrade, { SyncTargetUpgradeResult } from '@joplin/lib/services/synchronizer/gui/useSyncTargetUpgrade';
 
-const { render } = require('react-dom');
-const ipcRenderer = require('electron').ipcRenderer;
+import { createRoot } from 'react-dom/client';
+import { ipcRenderer } from 'electron';
 import Setting from '@joplin/lib/models/Setting';
-const bridge = require('@electron/remote').require('./bridge').default;
+import restart from '../services/restart';
+import shim from '@joplin/lib/shim';
 
 function useAppCloseHandler(upgradeResult: SyncTargetUpgradeResult) {
-	useEffect(function() {
+	useEffect(() => {
 		async function onAppClose() {
 			let canClose = true;
 
 			if (!upgradeResult.done) {
-				canClose = confirm('The synchronisation target upgrade is still running and it is recommanded to let it finish. Close the application anyway?');
+				canClose = await shim.showConfirmationDialog('The synchronisation target upgrade is still running and it is recommanded to let it finish. Close the application anyway?');
 			}
 
 			if (canClose) {
@@ -38,7 +39,7 @@ function useAppCloseHandler(upgradeResult: SyncTargetUpgradeResult) {
 }
 
 function useStyle() {
-	useEffect(function() {
+	useEffect(() => {
 		const element = document.createElement('style');
 		element.appendChild(document.createTextNode(`
 			body {
@@ -62,10 +63,11 @@ function useStyle() {
 }
 
 function useRestartOnDone(upgradeResult: SyncTargetUpgradeResult) {
-	useEffect(function() {
+	useEffect(() => {
 		if (upgradeResult.done && !upgradeResult.error) {
-			bridge().restart();
+			void restart();
 		}
+		// eslint-disable-next-line @seiyab/react-hooks/exhaustive-deps -- Old code before rule was applied
 	}, [upgradeResult.done]);
 }
 
@@ -99,4 +101,5 @@ function Root_UpgradeSyncTarget() {
 	);
 }
 
-render(<Root_UpgradeSyncTarget />, document.getElementById('react-root'));
+const root = createRoot(document.getElementById('react-root'));
+root.render(<Root_UpgradeSyncTarget />);

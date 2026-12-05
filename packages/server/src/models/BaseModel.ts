@@ -1,14 +1,16 @@
 import { WithDates, WithUuid, databaseSchema, ItemType, Uuid, User } from '../services/database/types';
 import { DbConnection, QueryContext } from '../db';
 import TransactionHandler from '../utils/TransactionHandler';
-import uuidgen from '../utils/uuidgen';
+import { uuidgen } from '../utils/uuid';
 import { ErrorUnprocessableEntity, ErrorBadRequest } from '../utils/errors';
 import { Models, NewModelFactoryHandler } from './factory';
-import * as EventEmitter from 'events';
-import { Config } from '../utils/types';
+import { Config, Env } from '../utils/types';
 import personalizedUserContentBaseUrl from '@joplin/lib/services/joplinServer/personalizedUserContentBaseUrl';
-import Logger from '@joplin/lib/Logger';
+import Logger from '@joplin/utils/Logger';
 import dbuuid from '../utils/dbuuid';
+import { defaultPagination, PaginatedResults, Pagination } from './utils/pagination';
+import { Knex } from 'knex';
+import { unique } from '../utils/array';
 
 const logger = Logger.create('BaseModel');
 
@@ -22,8 +24,8 @@ export enum UuidType {
 export interface SaveOptions {
 	isNew?: boolean;
 	skipValidation?: boolean;
-	validationRules?: any;
-	previousItem?: any;
+	validationRules?: Record<string, unknown>;
+	previousItem?: Record<string, unknown>;
 	queryContext?: QueryContext;
 }
 
@@ -31,15 +33,19 @@ export interface LoadOptions {
 	fields?: string[];
 }
 
+export interface AllPaginatedOptions extends LoadOptions {
+	queryCallback?: (query: Knex.QueryBuilder)=> Knex.QueryBuilder;
+}
+
 export interface DeleteOptions {
-	validationRules?: any;
+	validationRules?: Record<string, unknown>;
 	allowNoOp?: boolean;
 	deletedItemUserIds?: Record<Uuid, Uuid[]>;
 }
 
 export interface ValidateOptions {
 	isNew?: boolean;
-	rules?: any;
+	rules?: Record<string, unknown>;
 }
 
 export enum AclAction {
@@ -54,14 +60,15 @@ export default abstract class BaseModel<T> {
 
 	private defaultFields_: string[] = [];
 	private db_: DbConnection;
+	private dbSlave_: DbConnection;
 	private transactionHandler_: TransactionHandler;
 	private modelFactory_: NewModelFactoryHandler;
-	private static eventEmitter_: EventEmitter = null;
 	private config_: Config;
 	private savePoints_: SavePoint[] = [];
 
-	public constructor(db: DbConnection, modelFactory: NewModelFactoryHandler, config: Config) {
+	public constructor(db: DbConnection, dbSlave: DbConnection, modelFactory: NewModelFactoryHandler, config: Config) {
 		this.db_ = db;
+		this.dbSlave_ = dbSlave;
 		this.modelFactory_ = modelFactory;
 		this.config_ = config;
 
@@ -83,6 +90,10 @@ export default abstract class BaseModel<T> {
 		return this.config_.userContentBaseUrl;
 	}
 
+	protected get env(): Env {
+		return this.config_.env;
+	}
+
 	protected personalizedUserContentBaseUrl(userId: Uuid): string {
 		return personalizedUserContentBaseUrl(userId, this.baseUrl, this.userContentBaseUrl);
 	}
@@ -100,6 +111,10 @@ export default abstract class BaseModel<T> {
 		return this.db_;
 	}
 
+	public get dbSlave(): DbConnection {
+		return this.dbSlave_;
+	}
+
 	protected get defaultFields(): string[] {
 		if (!this.defaultFields_.length) {
 			this.defaultFields_ = Object.keys(databaseSchema[this.tableName]);
@@ -107,18 +122,15 @@ export default abstract class BaseModel<T> {
 		return this.defaultFields_.slice();
 	}
 
-	public static get eventEmitter(): EventEmitter {
-		if (!this.eventEmitter_) {
-			this.eventEmitter_ = new EventEmitter();
-		}
-		return this.eventEmitter_;
+	protected get defaultFieldsWithPrefix(): string[] {
+		return this.defaultFields.map(f => `${this.tableName}.${f}`);
 	}
 
 	public async checkIfAllowed(_user: User, _action: AclAction, _resource: T = null): Promise<void> {
 		throw new Error('Must be overriden');
 	}
 
-	protected selectFields(options: LoadOptions, defaultFields: string[] = null, mainTable: string = '', requiredFields: string[] = []): string[] {
+	protected selectFields(options: LoadOptions, defaultFields: string[] = null, mainTable = '', requiredFields: string[] = []): string[] {
 		let output: string[] = [];
 		if (options && options.fields) {
 			output = options.fields;
@@ -164,6 +176,10 @@ export default abstract class BaseModel<T> {
 		return true;
 	}
 
+	protected hasUpdatedTime(): boolean {
+		return this.autoTimestampEnabled();
+	}
+
 	protected get hasParentId(): boolean {
 		return false;
 	}
@@ -190,7 +206,7 @@ export default abstract class BaseModel<T> {
 	//
 	// The `name` argument is only for debugging, so that any stuck transaction
 	// can be more easily identified.
-	protected async withTransaction<T>(fn: Function, name: string): Promise<T> {
+	protected async withTransaction<T>(fn: ()=> Promise<T>, name = ''): Promise<T> {
 		const debugSteps = false;
 		const debugTimeout = true;
 		const timeoutMs = 10000;
@@ -205,6 +221,7 @@ export default abstract class BaseModel<T> {
 
 		txIndex = await this.transactionHandler_.start(name);
 
+		// eslint-disable-next-line no-console
 		if (debugSteps) console.info('START', name, txIndex);
 
 		let output: T = null;
@@ -212,6 +229,7 @@ export default abstract class BaseModel<T> {
 		try {
 			output = await fn();
 		} catch (error) {
+			// eslint-disable-next-line no-console
 			if (debugSteps) console.info('ROLLBACK', name, txIndex);
 
 			await this.transactionHandler_.rollback(txIndex);
@@ -221,6 +239,7 @@ export default abstract class BaseModel<T> {
 			if (debugTimerId) clearTimeout(debugTimerId);
 		}
 
+		// eslint-disable-next-line no-console
 		if (debugSteps) console.info('COMMIT', name, txIndex);
 
 		await this.transactionHandler_.commit(txIndex);
@@ -228,8 +247,36 @@ export default abstract class BaseModel<T> {
 	}
 
 	public async all(options: LoadOptions = {}): Promise<T[]> {
-		const rows: any[] = await this.db(this.tableName).select(this.selectFields(options));
+		const rows = await this.db(this.tableName).select(this.selectFields(options));
 		return rows as T[];
+	}
+
+	public async allPaginated(pagination: Pagination, options: AllPaginatedOptions = {}): Promise<PaginatedResults<T>> {
+		pagination = {
+			...defaultPagination(),
+			...pagination,
+		};
+
+		const itemCount = await this.count();
+
+		let query = this
+			.db(this.tableName)
+			.select(this.selectFields(options));
+
+		if (options.queryCallback) query = options.queryCallback(query);
+
+		void query
+			.orderBy(pagination.order[0].by, pagination.order[0].dir)
+			.offset((pagination.page - 1) * pagination.limit)
+			.limit(pagination.limit);
+
+		const items = (await query) as T[];
+
+		return {
+			items,
+			page_count: Math.ceil(itemCount / pagination.limit),
+			has_more: items.length >= pagination.limit,
+		};
 	}
 
 	public async count(): Promise<number> {
@@ -242,23 +289,27 @@ export default abstract class BaseModel<T> {
 	public fromApiInput(object: T): T {
 		const blackList = ['updated_time', 'created_time', 'owner_id'];
 		const whiteList = Object.keys(databaseSchema[this.tableName]);
-		const output: any = { ...object };
+		const output: Record<string, unknown> = { ...(object as Record<string, unknown>) };
 
 		for (const f in object) {
 			if (blackList.includes(f)) delete output[f];
 			if (!whiteList.includes(f)) delete output[f];
 		}
 
-		return output;
+		return output as T;
 	}
 
-	protected objectToApiOutput(object: T): T {
+	protected async objectToApiOutput(object: T): Promise<T> {
 		return { ...object };
 	}
 
-	public toApiOutput(object: T | T[]): T | T[] {
+	public async toApiOutput(object: T | T[]): Promise<T | T[]> {
 		if (Array.isArray(object)) {
-			return object.map(f => this.objectToApiOutput(f));
+			const output: T[] = [];
+			for (let i = 0; i < object.length; i++) {
+				output.push(await this.objectToApiOutput(object[i]));
+			}
+			return output;
 		} else {
 			return this.objectToApiOutput(object);
 		}
@@ -272,13 +323,13 @@ export default abstract class BaseModel<T> {
 	protected async isNew(object: T, options: SaveOptions): Promise<boolean> {
 		if (options.isNew === false) return false;
 		if (options.isNew === true) return true;
-		if ('id' in object && !(object as WithUuid).id) throw new Error('ID cannot be undefined or null');
+		if (typeof object === 'object' && object && 'id' in object && !(object as WithUuid).id) throw new Error('ID cannot be undefined or null');
 		return !(object as WithUuid).id;
 	}
 
 	public async save(object: T, options: SaveOptions = {}): Promise<T> {
 		if (!object) throw new Error('Object cannot be empty');
-		const toSave = Object.assign({}, object);
+		const toSave = { ...object };
 
 		const isNew = await this.isNew(object, options);
 
@@ -291,7 +342,7 @@ export default abstract class BaseModel<T> {
 			if (isNew) {
 				(toSave as WithDates).created_time = timestamp;
 			}
-			(toSave as WithDates).updated_time = timestamp;
+			if (this.hasUpdatedTime()) (toSave as WithDates).updated_time = timestamp;
 		}
 
 		if (options.skipValidation !== true) object = await this.validate(object, { isNew: isNew, rules: options.validationRules ? options.validationRules : {} });
@@ -314,8 +365,9 @@ export default abstract class BaseModel<T> {
 		return toSave;
 	}
 
-	public async loadByIds(ids: string[], options: LoadOptions = {}): Promise<T[]> {
+	public async loadByIds(ids: string[] | number[], options: LoadOptions = {}): Promise<T[]> {
 		if (!ids.length) return [];
+		ids = unique(ids);
 		return this.db(this.tableName).select(options.fields || this.defaultFields).whereIn('id', ids);
 	}
 
@@ -343,26 +395,24 @@ export default abstract class BaseModel<T> {
 		return !!o;
 	}
 
-	public async load(id: string, options: LoadOptions = {}): Promise<T> {
-		if (!id) throw new Error('id cannot be empty');
+	public async load(id: Uuid | number, options: LoadOptions = {}): Promise<T> {
+		if (!id) throw new ErrorBadRequest('id cannot be empty');
 
 		return this.db(this.tableName).select(options.fields || this.defaultFields).where({ id: id }).first();
 	}
 
 	public async delete(id: string | string[] | number | number[], options: DeleteOptions = {}): Promise<void> {
-		if (!id) throw new Error('id cannot be empty');
+		if (!id) throw new ErrorBadRequest('id cannot be empty');
 
 		const ids = (typeof id === 'string' || typeof id === 'number') ? [id] : id;
 
 		if (!ids.length) throw new Error('no id provided');
 
 		await this.withTransaction(async () => {
-			const query = this.db(this.tableName).where({ id: ids[0] });
-			for (let i = 1; i < ids.length; i++) {
-				await query.orWhere({ id: ids[i] });
-			}
-
-			const deletedCount = await query.del();
+			// Use whereIn rather than chaining orWhere in a loop: the latter
+			// builds a giant OR clause that's expensive for both Knex to
+			// assemble and Postgres to parse.
+			const deletedCount = await this.db(this.tableName).whereIn('id', ids as (string|number)[]).del();
 			if (!options.allowNoOp && deletedCount !== ids.length) throw new Error(`${ids.length} row(s) should have been deleted but ${deletedCount} row(s) were deleted. ID: ${id}`);
 		}, 'BaseModel::delete');
 	}

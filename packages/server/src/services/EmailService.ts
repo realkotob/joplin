@@ -1,34 +1,37 @@
-import Logger from '@joplin/lib/Logger';
+import Logger from '@joplin/utils/Logger';
 import BaseService from './BaseService';
 import Mail = require('nodemailer/lib/mailer');
 import SMTPTransport = require('nodemailer/lib/smtp-transport');
 import { createTransport } from 'nodemailer';
 import { Email, EmailSender } from '../services/database/types';
 import { errorToString } from '../utils/errors';
-import EmailModel from '../models/EmailModel';
 import { markdownBodyToHtml, markdownBodyToPlainText } from './email/utils';
+import { MailerSecurity } from '../env';
+import { senderInfo } from '../models/utils/email';
+import { isValidEmailRecipient } from '../utils/validation';
 
 const logger = Logger.create('EmailService');
 
-interface Participant {
-	name: string;
-	email: string;
-}
-
 export default class EmailService extends BaseService {
 
-	private transport_: any;
+	private transport_: Mail | null = null;
 
 	private async transport(): Promise<Mail> {
 		if (!this.transport_) {
 			try {
-				if (!this.senderInfo(EmailSender.NoReply).email) {
+				if (!senderInfo(EmailSender.NoReply).email) {
 					throw new Error('No-reply email must be set for email service to work (Set env variable MAILER_NOREPLY_EMAIL)');
 				}
+
+				// NodeMailer's TLS options are weird:
+				// https://nodemailer.com/smtp/#tls-options
+
 				const options: SMTPTransport.Options = {
 					host: this.config.mailer.host,
 					port: this.config.mailer.port,
-					secure: this.config.mailer.secure,
+					secure: this.config.mailer.security === MailerSecurity.Tls,
+					ignoreTLS: this.config.mailer.security === MailerSecurity.None,
+					requireTLS: this.config.mailer.security === MailerSecurity.Starttls,
 				};
 				if (this.config.mailer.authUser || this.config.mailer.authPassword) {
 					options.auth = {
@@ -51,29 +54,11 @@ export default class EmailService extends BaseService {
 		return this.transport_;
 	}
 
-	private senderInfo(senderId: EmailSender): Participant {
-		if (senderId === EmailSender.NoReply) {
-			return {
-				name: this.config.mailer.noReplyName,
-				email: this.config.mailer.noReplyEmail,
-			};
-		}
-
-		if (senderId === EmailSender.Support) {
-			return {
-				name: this.config.supportName,
-				email: this.config.supportEmail,
-			};
-		}
-
-		throw new Error(`Invalid sender ID: ${senderId}`);
-	}
-
 	private escapeEmailField(f: string): string {
 		return f.replace(/[\n\r"<>]/g, '');
 	}
 
-	private formatNameAndEmail(email: string, name: string = ''): string {
+	private formatNameAndEmail(email: string, name = ''): string {
 		if (!email) throw new Error('Email is required');
 		const output: string[] = [];
 		if (name) output.push(`"${this.escapeEmailField(name)}"`);
@@ -92,15 +77,7 @@ export default class EmailService extends BaseService {
 			const transport = await this.transport();
 
 			for (const email of emails) {
-				const sender = this.senderInfo(email.sender_id);
-
-				const mailOptions: Mail.Options = {
-					from: this.formatNameAndEmail(sender.email, sender.name),
-					to: this.formatNameAndEmail(email.recipient_email, email.recipient_name),
-					subject: email.subject,
-					text: markdownBodyToPlainText(email.body),
-					html: markdownBodyToHtml(email.body),
-				};
+				const sender = senderInfo(email.sender_id);
 
 				const emailToSave: Email = {
 					id: email.id,
@@ -108,6 +85,18 @@ export default class EmailService extends BaseService {
 				};
 
 				try {
+					// Checked here, rather than when formatting the address, so that only this email fails. A list of
+					// addresses would otherwise be sent to every one of them.
+					if (!isValidEmailRecipient(email.recipient_email)) throw new Error(`Invalid recipient: ${email.recipient_email.substring(0, 100)}`);
+
+					const mailOptions: Mail.Options = {
+						from: this.formatNameAndEmail(sender.email, sender.name),
+						to: this.formatNameAndEmail(email.recipient_email, email.recipient_name),
+						subject: email.subject,
+						text: markdownBodyToPlainText(email.body),
+						html: markdownBodyToHtml(email.body),
+					};
+
 					await transport.sendMail(mailOptions);
 					emailToSave.sent_success = 1;
 					emailToSave.error = '';
@@ -125,19 +114,12 @@ export default class EmailService extends BaseService {
 		logger.info(`Maintenance completed in ${Date.now() - startTime}ms`);
 	}
 
-	public async runInBackground() {
+	public checkConfiguration() {
 		if (!this.config.mailer.host || !this.config.mailer.enabled) {
 			this.enabled_ = false;
 			logger.info('Service will be disabled because mailer config is not set or is explicitly disabled');
 			return;
 		}
-
-		EmailModel.eventEmitter.on('queued', () => {
-			logger.info('Email was queued - scheduling maintenance');
-			void this.scheduleMaintenance();
-		});
-
-		await super.runInBackground();
 	}
 
 }

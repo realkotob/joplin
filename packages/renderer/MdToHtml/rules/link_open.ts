@@ -1,11 +1,13 @@
 import { RuleOptions } from '../../MdToHtml';
 import linkReplacement from '../linkReplacement';
-import utils from '../../utils';
+import * as utils from '../../utils';
+import type * as MarkdownIt from 'markdown-it';
+import type Token = require('markdown-it/lib/token');
 
 const urlUtils = require('../../urlUtils.js');
 
-function plugin(markdownIt: any, ruleOptions: RuleOptions) {
-	markdownIt.renderer.rules.link_open = function(tokens: any[], idx: number) {
+function plugin(markdownIt: MarkdownIt, ruleOptions: RuleOptions) {
+	markdownIt.renderer.rules.link_open = function(tokens: Token[], idx: number) {
 		const token = tokens[idx];
 		const href = utils.getAttr(token.attrs, 'href');
 		const resourceHrefInfo = urlUtils.parseResourceUrl(href);
@@ -21,6 +23,7 @@ function plugin(markdownIt: any, ruleOptions: RuleOptions) {
 			postMessageSyntax: ruleOptions.postMessageSyntax,
 			enableLongPress: ruleOptions.enableLongPress,
 			itemIdToUrl: ruleOptions.itemIdToUrl,
+			showNoteLinkIcon: ruleOptions.showNoteLinkIcon,
 		});
 
 		ruleOptions.context.currentLinks.push({

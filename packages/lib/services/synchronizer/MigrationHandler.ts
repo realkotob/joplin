@@ -80,7 +80,7 @@ export default class MigrationHandler extends BaseService {
 		}
 	}
 
-	async upgrade(targetVersion: number = 0) {
+	public async upgrade(targetVersion = 0) {
 		const supportedSyncTargetVersion = Setting.value('syncVersion');
 		const syncTargetInfo = await this.fetchSyncTargetInfo();
 
@@ -111,8 +111,8 @@ export default class MigrationHandler extends BaseService {
 			timeoutMs: 1000 * 30,
 		});
 
-		let autoLockError = null;
-		this.lockHandler_.startAutoLockRefresh(exclusiveLock, (error: any) => {
+		let autoLockError: Error | null = null;
+		this.lockHandler_.startAutoLockRefresh(exclusiveLock, (error: Error) => {
 			autoLockError = error;
 		});
 

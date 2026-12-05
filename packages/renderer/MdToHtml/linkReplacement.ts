@@ -1,38 +1,41 @@
-import utils, { ItemIdToUrlHandler } from '../utils';
-const Entities = require('html-entities').AllHtmlEntities;
+import { LinkRenderingType } from '../MdToHtml';
+import { ItemIdToUrlHandler, OptionsResourceModel, ResourceEntity, ResourceInfos } from '../types';
+import * as utils from '../utils';
+import createEventHandlingAttrs from './createEventHandlingAttrs';
+import { AllHtmlEntities as Entities } from 'html-entities';
 const htmlentities = new Entities().encode;
 const urlUtils = require('../urlUtils.js');
 const { getClassNameForMimeType } = require('font-awesome-filetypes');
 
 export interface Options {
 	title?: string;
-	resources?: any;
-	ResourceModel?: any;
-	linkRenderingType?: number;
+	resources?: ResourceInfos;
+	ResourceModel?: OptionsResourceModel;
+	linkRenderingType?: LinkRenderingType;
 	plainResourceRendering?: boolean;
 	postMessageSyntax?: string;
 	enableLongPress?: boolean;
 	itemIdToUrl?: ItemIdToUrlHandler;
+	showNoteLinkIcon?: boolean;
 }
 
 export interface LinkReplacementResult {
 	html: string;
-	resource: any;
+	resource: ResourceEntity | null;
 	resourceReady: boolean;
 	resourceFullPath: string;
 }
 
 export default function(href: string, options: Options = null): LinkReplacementResult {
-	options = {
-		title: '',
-		resources: {},
-		ResourceModel: null,
-		linkRenderingType: 1,
-		plainResourceRendering: false,
-		postMessageSyntax: 'postMessage',
-		enableLongPress: false,
-		...options,
-	};
+	options = { ...options };
+	options.title ??= '';
+	options.resources ??= {};
+	options.ResourceModel ??= null;
+	options.linkRenderingType ??= LinkRenderingType.JavaScriptHandler;
+	options.plainResourceRendering ??= false;
+	options.postMessageSyntax ??= 'postMessage';
+	options.enableLongPress ??= false;
+	options.showNoteLinkIcon ??= true;
 
 	const resourceHrefInfo = urlUtils.parseResourceUrl(href);
 	const isResourceUrl = options.resources && !!resourceHrefInfo;
@@ -72,12 +75,16 @@ export default function(href: string, options: Options = null): LinkReplacementR
 			if (resourceHrefInfo.hash) href += `#${resourceHrefInfo.hash}`;
 			resourceIdAttr = `data-resource-id='${resourceId}'`;
 
-			const iconType = mime ? getClassNameForMimeType(mime) : 'fa-joplin';
-
+			let iconType;
+			if (mime) {
+				iconType = getClassNameForMimeType(mime);
+			} else {
+				iconType = options.showNoteLinkIcon ? 'fa-joplin' : '';
+			}
 			// Icons are defined in lib/renderers/noteStyle using inline svg
 			// The icons are taken from fork-awesome but use the font-awesome naming scheme in order
 			// to be more compatible with the getClass library
-			icon = `<span class="resource-icon ${iconType}"></span>`;
+			icon = iconType ? `<span class="resource-icon ${iconType}"></span>` : '';
 		}
 	} else {
 		// If the link is a plain URL (as opposed to a resource link), set the href to the actual
@@ -92,16 +99,14 @@ export default function(href: string, options: Options = null): LinkReplacementR
 
 	let js = `${options.postMessageSyntax}(${JSON.stringify(href)}, { resourceId: ${JSON.stringify(resourceId)} }); return false;`;
 	if (options.enableLongPress && !!resourceId) {
-		const onClick = `${options.postMessageSyntax}(${JSON.stringify(href)})`;
-		const onLongClick = `${options.postMessageSyntax}("longclick:${resourceId}")`;
-		// if t is set when ontouchstart is called it means the user has already touched the screen once and this is the 2nd touch
-		// in this case we assume the user is trying to zoom and we don't want to show the menu
-		const touchStart = `if (typeof(t) !== "undefined" && !!t) { clearTimeout(t); t = null; } else { t = setTimeout(() => { t = null; ${onLongClick}; }, ${utils.longPressDelay}); }`;
-		const cancel = 'if (!!t) {clearTimeout(t); t=null;';
-		const touchEnd = `${cancel} ${onClick};}`;
-		js = `ontouchstart='${touchStart}' ontouchend='${touchEnd}' ontouchcancel='${cancel} ontouchmove="${cancel}'`;
+		const onClick = `${options.postMessageSyntax}(${JSON.stringify(href)}); return false;`;
+		js = createEventHandlingAttrs(resourceId, {
+			enableLongPress: options.enableLongPress ?? false,
+			postMessageSyntax: options.postMessageSyntax ?? 'void',
+			enableEditPopup: false,
+		}, onClick);
 	} else {
-		js = `onclick='${js}'`;
+		js = `onclick='${htmlentities(js)}'`;
 	}
 
 	if (hrefAttr.indexOf('#') === 0 && href.indexOf('#') === 0) js = ''; // If it's an internal anchor, don't add any JS since the webview is going to handle navigating to the right place
@@ -114,16 +119,28 @@ export default function(href: string, options: Options = null): LinkReplacementR
 
 	let resourceFullPath = resource && options?.ResourceModel?.fullPath ? options.ResourceModel.fullPath(resource) : null;
 
+	// Handle overrides
+	let addedHrefAttr = false;
 	if (resourceId && options.itemIdToUrl) {
 		const url = options.itemIdToUrl(resourceId);
-		attrHtml.push(`href='${htmlentities(url)}'`);
-		resourceFullPath = url;
-	} else if (options.plainResourceRendering || options.linkRenderingType === 2) {
+		if (url !== null) {
+			attrHtml.push(`href='${htmlentities(url)}'`);
+			resourceFullPath = url;
+			addedHrefAttr = true;
+		}
+	}
+
+	if (addedHrefAttr) {
+		// Done -- the HREF has already bee set.
+	} else if (options.plainResourceRendering || options.linkRenderingType === LinkRenderingType.HrefHandler) {
 		icon = '';
 		attrHtml.push(`href='${htmlentities(href)}'`);
 	} else {
 		attrHtml.push(`href='${htmlentities(hrefAttr)}'`);
-		if (js) attrHtml.push(js);
+	}
+
+	if (js && options.linkRenderingType === LinkRenderingType.JavaScriptHandler) {
+		attrHtml.push(js);
 	}
 
 	return {

@@ -1,4 +1,4 @@
-import { LoggerWrapper } from '@joplin/lib/Logger';
+import { LoggerWrapper } from '@joplin/utils/Logger';
 import { StripePublicConfig } from '@joplin/lib/utils/joplinCloud';
 import * as Koa from 'koa';
 import { User, Uuid } from '../services/database/types';
@@ -7,6 +7,7 @@ import { Account } from '../models/UserModel';
 import { Services } from '../services/types';
 import { Routers } from './routeUtils';
 import { DbConnection } from '../db';
+import { EnvVariables, MailerSecurity } from '../env';
 
 export enum Env {
 	Dev = 'dev',
@@ -24,6 +25,7 @@ export interface NotificationView {
 interface AppContextJoplin {
 	env: Env;
 	db: DbConnection;
+	dbSlave: DbConnection;
 	models: Models;
 	appLogger(): LoggerWrapper;
 	notifications: NotificationView[];
@@ -64,9 +66,11 @@ export interface DatabaseConfig {
 	port?: number;
 	user?: string;
 	password?: string;
+	connectionString?: string;
 	asyncStackTraces?: boolean;
 	slowQueryLogEnabled?: boolean;
 	slowQueryLogMinDuration?: number;
+	maxConnections?: number;
 	autoMigration?: boolean;
 }
 
@@ -74,7 +78,7 @@ export interface MailerConfig {
 	enabled: boolean;
 	host: string;
 	port: number;
-	secure: boolean;
+	security: MailerSecurity;
 	authUser: string;
 	authPassword: string;
 	noReplyName: string;
@@ -109,7 +113,7 @@ export enum StorageDriverType {
 //   old storage will be cleared and all content will be on the new storage.
 //
 // - In ReadAndWrite mode, it's going to write the content to the fallback
-//   driver too. This is purely for safey - it allows deploying the new storage
+//   driver too. This is purely for safety - it allows deploying the new storage
 //   (such as the filesystem or S3) but still keep the old content up-to-date.
 //   So if something goes wrong it's possible to go back to the old storage
 //   until the new one is working.
@@ -124,43 +128,73 @@ export interface StorageDriverConfig {
 	path?: string;
 	mode?: StorageDriverMode;
 	region?: string;
+	endpoint?: string;
 	accessKeyId?: string;
 	secretAccessKeyId?: string;
 	bucket?: string;
 }
 
-export interface Config {
+export interface LdapConfig {
+	enabled: boolean;
+	userCreation: boolean;
+	host: string;
+	mailAttribute: string;
+	fullNameAttribute: string;
+	baseDN: string;
+	bindDN: string;
+	bindPW: string;
+	tlsCaFile: string;
+}
+
+export interface SamlConfig {
+	enabled: boolean;
+	identityProviderConfigFile: string;
+	serviceProviderConfigFile: string;
+	organizationDisplayName: string;
+}
+
+export interface Config extends EnvVariables {
 	appVersion: string;
+	joplinServerVersion: string; // May be different from appVersion, if this is a fork of JS
 	appName: string;
 	env: Env;
 	port: number;
 	rootDir: string;
 	viewDir: string;
 	layoutDir: string;
+	assetsDir: string;
 	// Note that, for now, nothing is being logged to file. Log is just printed
 	// to stdout, which is then handled by Docker own log mechanism
 	logDir: string;
 	tempDir: string;
+	resourceDir: string;
 	baseUrl: string;
 	apiBaseUrl: string;
+	adminBaseUrl: string;
 	userContentBaseUrl: string;
 	joplinAppBaseUrl: string;
 	signupEnabled: boolean;
 	termsEnabled: boolean;
+	defaultAdminPassword: string;
 	accountTypesEnabled: boolean;
 	showErrorStackTraces: boolean;
 	database: DatabaseConfig;
+	databaseSlave: DatabaseConfig;
 	mailer: MailerConfig;
 	stripe: StripeConfig;
 	supportEmail: string;
 	supportName: string;
 	businessEmail: string;
 	isJoplinCloud: boolean;
+	isJoplinServerBusiness: boolean;
 	cookieSecure: boolean;
+	cookieSameSite: 'strict' | 'lax' | 'none' | boolean;
 	storageDriver: StorageDriverConfig;
 	storageDriverFallback: StorageDriverConfig;
 	itemSizeHardLimit: number;
 	maxTimeDrift: number;
+	ldap: LdapConfig[];
+	saml: SamlConfig;
 }
 
 export enum HttpMethod {
@@ -181,4 +215,10 @@ export type KoaNext = ()=> Promise<void>;
 
 export interface CommandContext {
 	models: Models;
+}
+
+export type SamlRelayState = 'web-login' | 'app-login' | null;
+export interface SamlPostResponse {
+	SAMLResponse: string;
+	RelayState?: SamlRelayState;
 }

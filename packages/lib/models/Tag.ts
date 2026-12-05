@@ -1,22 +1,29 @@
-import { TagEntity } from '../services/database/types';
+import { TagEntity, TagsWithNoteCountEntity } from '../services/database/types';
 
-import BaseModel from '../BaseModel';
+import BaseModel, { DeleteOptions, SearchOptions } from '../BaseModel';
 import BaseItem from './BaseItem';
 import NoteTag from './NoteTag';
-import Note from './Note';
+import Note, { PreviewsOptions } from './Note';
 import { _ } from '../locale';
+import ActionLogger from '../utils/ActionLogger';
+import { LoadOptions, SaveOptions } from './utils/types';
 
 export default class Tag extends BaseItem {
-	static tableName() {
+	public static tableName() {
 		return 'tags';
 	}
 
-	static modelType() {
+	public static modelType() {
 		return BaseModel.TYPE_TAG;
 	}
 
-	static async noteIds(tagId: string) {
-		const rows = await this.db().selectAll('SELECT note_id FROM note_tags WHERE tag_id = ?', [tagId]);
+	public static async noteIds(tagId: string) {
+		const rows = await this.db().selectAll(`
+			SELECT note_id
+			FROM note_tags
+			LEFT JOIN notes ON notes.id = note_tags.note_id
+			WHERE tag_id = ? AND notes.deleted_time = 0
+		`, [tagId]);
 		const output = [];
 		for (let i = 0; i < rows.length; i++) {
 			output.push(rows[i].note_id);
@@ -24,7 +31,7 @@ export default class Tag extends BaseItem {
 		return output;
 	}
 
-	static async notes(tagId: string, options: any = null) {
+	public static async notes(tagId: string, options: PreviewsOptions = null) {
 		if (options === null) options = {};
 
 		const noteIds = await this.noteIds(tagId);
@@ -32,24 +39,29 @@ export default class Tag extends BaseItem {
 
 		return Note.previews(
 			null,
-			Object.assign({}, options, {
-				conditions: [`id IN ("${noteIds.join('","')}")`],
-			})
+			{ ...options, conditions: [`id IN (${this.escapeIdsForSql(noteIds)})`] },
 		);
 	}
 
 	// Untag all the notes and delete tag
-	static async untagAll(tagId: string) {
+	public static async untagAll(tagId: string) {
 		const noteTags = await NoteTag.modelSelectAll('SELECT id FROM note_tags WHERE tag_id = ?', [tagId]);
 		for (let i = 0; i < noteTags.length; i++) {
-			await NoteTag.delete(noteTags[i].id);
+			await NoteTag.delete(noteTags[i].id, { sourceDescription: 'untagAll/disassociate note' });
 		}
 
-		await Tag.delete(tagId);
+		await Tag.delete(tagId, { sourceDescription: 'untagAll/delete tag' });
 	}
 
-	static async delete(id: string, options: any = null) {
-		if (!options) options = {};
+	public static async delete(id: string, options: DeleteOptions = {}) {
+		const actionLogger = ActionLogger.from(options.sourceDescription);
+		const tagTitle = (await Tag.load(id)).title;
+		actionLogger.addDescription(`tag title: ${JSON.stringify(tagTitle)}`);
+
+		options = {
+			...options,
+			sourceDescription: actionLogger,
+		};
 
 		await super.delete(id, options);
 
@@ -59,7 +71,7 @@ export default class Tag extends BaseItem {
 		});
 	}
 
-	static async addNote(tagId: string, noteId: string) {
+	public static async addNote(tagId: string, noteId: string) {
 		const hasIt = await this.hasNote(tagId, noteId);
 		if (hasIt) return;
 
@@ -89,46 +101,61 @@ export default class Tag extends BaseItem {
 		return output;
 	}
 
-	static async removeNote(tagId: string, noteId: string) {
+	public static async removeNote(tagId: string, noteId: string) {
+		const tag = await Tag.load(tagId);
+
+		const actionLogger = ActionLogger.from(`Tag/removeNote - tag: ${tag.title}`);
+
 		const noteTags = await NoteTag.modelSelectAll('SELECT id FROM note_tags WHERE tag_id = ? and note_id = ?', [tagId, noteId]);
 		for (let i = 0; i < noteTags.length; i++) {
-			await NoteTag.delete(noteTags[i].id);
+			await NoteTag.delete(noteTags[i].id, { sourceDescription: actionLogger.clone() });
 		}
 
 		this.dispatch({
 			type: 'NOTE_TAG_REMOVE',
-			item: await Tag.load(tagId),
+			item: tag,
+			noteId: noteId,
 		});
 	}
 
-	static loadWithCount(tagId: string) {
+	public static loadWithCount(tagId: string) {
 		const sql = 'SELECT * FROM tags_with_note_count WHERE id = ?';
 		return this.modelSelectOne(sql, [tagId]);
 	}
 
-	static async hasNote(tagId: string, noteId: string) {
-		const r = await this.db().selectOne('SELECT note_id FROM note_tags WHERE tag_id = ? AND note_id = ? LIMIT 1', [tagId, noteId]);
+	public static async hasNote(tagId: string, noteId: string) {
+		const r = await this.db().selectOne(`
+			SELECT note_id
+			FROM note_tags
+			LEFT JOIN notes ON notes.id = note_tags.note_id
+			WHERE tag_id = ? AND note_id = ? AND deleted_time = 0
+			LIMIT 1
+		`, [tagId, noteId]);
 		return !!r;
 	}
 
-	static async allWithNotes() {
+	public static async allWithNotes(): Promise<TagsWithNoteCountEntity[]> {
 		return await Tag.modelSelectAll('SELECT * FROM tags_with_note_count');
 	}
 
-	static async searchAllWithNotes(options: any) {
+	public static async searchAllWithNotes(options: SearchOptions) {
 		if (!options) options = {};
 		if (!options.conditions) options.conditions = [];
 		options.conditions.push('id IN (SELECT distinct id FROM tags_with_note_count)');
 		return this.search(options);
 	}
 
-	static async tagsByNoteId(noteId: string) {
+	public static async tagsByNoteId(noteId: string, options: LoadOptions = null) {
+		options = {
+			...options,
+		};
+
 		const tagIds = await NoteTag.tagIdsByNoteId(noteId);
 		if (!tagIds.length) return [];
-		return this.modelSelectAll(`SELECT * FROM tags WHERE id IN ("${tagIds.join('","')}")`);
+		return this.modelSelectAll(`SELECT ${options.fields ? this.db().escapeFields(options.fields) : '*'} FROM tags WHERE id IN (${this.escapeIdsForSql(tagIds)})`);
 	}
 
-	static async commonTagsByNoteIds(noteIds: string[]) {
+	public static async commonTagsByNoteIds(noteIds: string[]) {
 		if (!noteIds || noteIds.length === 0) {
 			return [];
 		}
@@ -140,40 +167,71 @@ export default class Tag extends BaseItem {
 				break;
 			}
 		}
-		return this.modelSelectAll(`SELECT * FROM tags WHERE id IN ("${commonTagIds.join('","')}")`);
+		return this.modelSelectAll(`SELECT * FROM tags WHERE id IN (${this.escapeIdsForSql(commonTagIds)})`);
 	}
 
-	static async loadByTitle(title: string) {
-		return this.loadByField('title', title, { caseInsensitive: true });
+	public static async loadByTitle(title: string): Promise<TagEntity | null> {
+		// Case insensitive matching via NOCASE does not work for certain characters, such as Ö or Cyrillic characters, but this is an accepted limitation
+		// now that mixed case tags are supported
+		const trimmedTitle = title.trim();
+		const normalizedTitle = trimmedTitle.normalize('NFC');
+		// We use a manual query here instead of loadByField to ensure deterministic ordering (ORDER BY created_time ASC)
+		// when visually similar tags exist in the database.
+		// We use created_time instead of id because IDs are UUIDs and cannot be meaningfully ordered.
+		const tag = await this.modelSelectOne(`SELECT * FROM ${this.tableName()} WHERE title = ? COLLATE NOCASE ORDER BY created_time ASC`, [trimmedTitle]);
+		if (tag) return tag;
+
+		if (normalizedTitle !== trimmedTitle) {
+			return await this.modelSelectOne(`SELECT * FROM ${this.tableName()} WHERE title = ? COLLATE NOCASE ORDER BY created_time ASC`, [normalizedTitle]);
+		}
+
+		return null;
 	}
 
-	static async addNoteTagByTitle(noteId: string, tagTitle: string) {
+	public static async addNoteTagByTitle(noteId: string, tagTitle: string) {
 		let tag = await this.loadByTitle(tagTitle);
 		if (!tag) tag = await Tag.save({ title: tagTitle }, { userSideValidation: true });
 		return await this.addNote(tag.id, noteId);
 	}
 
-	static async setNoteTagsByTitles(noteId: string, tagTitles: string[]) {
+	public static async setNoteTagsByTitles(noteId: string, tagTitles: string[]) {
+		// We deduplicate incoming tag titles by their lowercased NFC form before processing them.
+		// General case-insensitive lookup for special unicode characters is still limited by sqlite without extra extensions.
 		const previousTags = await this.tagsByNoteId(noteId);
-		const addedTitles = [];
+		const addedTitlesLowercased = [];
+		const addedTagIds = [];
 
-		for (let i = 0; i < tagTitles.length; i++) {
-			const title = tagTitles[i].trim().toLowerCase();
-			if (!title) continue;
+		const uniqueTagTitles = new Map<string, string>();
+		for (const title of tagTitles) {
+			const trimmedTitle = (title || '').trim();
+			if (!trimmedTitle) continue;
+
+			const normalizedLowercaseTitle = trimmedTitle.normalize('NFC').toLowerCase();
+			if (!uniqueTagTitles.has(normalizedLowercaseTitle)) {
+				uniqueTagTitles.set(normalizedLowercaseTitle, trimmedTitle);
+			}
+		}
+
+		for (const [normalizedLowercaseTitle, title] of uniqueTagTitles) {
 			let tag = await this.loadByTitle(title);
 			if (!tag) tag = await Tag.save({ title: title }, { userSideValidation: true });
 			await this.addNote(tag.id, noteId);
-			addedTitles.push(title);
+			addedTitlesLowercased.push(normalizedLowercaseTitle);
+			addedTagIds.push(tag.id);
 		}
 
 		for (let i = 0; i < previousTags.length; i++) {
-			if (addedTitles.indexOf(previousTags[i].title.toLowerCase()) < 0) {
-				await this.removeNote(previousTags[i].id, noteId);
+			const tag = previousTags[i];
+			const title = (tag.title || '').trim().normalize('NFC');
+			if (!title) continue;
+			const prevTitleLower = title.toLowerCase();
+			if (addedTitlesLowercased.indexOf(prevTitleLower) < 0 || addedTagIds.indexOf(tag.id) < 0) {
+				await this.removeNote(tag.id, noteId);
 			}
 		}
 	}
 
-	static async setNoteTagsByIds(noteId: string, tagIds: string[]) {
+	public static async setNoteTagsByIds(noteId: string, tagIds: string[]) {
 		const previousTags = await this.tagsByNoteId(noteId);
 		const addedIds = [];
 
@@ -190,22 +248,28 @@ export default class Tag extends BaseItem {
 		}
 	}
 
-	static async save(o: TagEntity, options: any = null) {
-		options = Object.assign({}, {
+	public static async save(o: TagEntity, options: SaveOptions = null) {
+		options = {
 			dispatchUpdateAction: true,
-			userSideValidation: false,
-		}, options);
+			userSideValidation: false, ...options,
+		};
+
+		const tagToSave = { ...o };
+		const trimmedTitle = tagToSave.title ? tagToSave.title.trim() : tagToSave.title;
 
 		if (options.userSideValidation) {
-			if ('title' in o) {
-				o.title = o.title.trim().toLowerCase();
-
-				const existingTag = await Tag.loadByTitle(o.title);
-				if (existingTag && existingTag.id !== o.id) throw new Error(_('The tag "%s" already exists. Please choose a different name.', o.title));
+			if ('title' in tagToSave && trimmedTitle) {
+				const existingTag = await Tag.loadByTitle(trimmedTitle);
+				if (existingTag && existingTag.id !== tagToSave.id) throw new Error(_('The tag "%s" already exists. Please choose a different name.', trimmedTitle));
 			}
 		}
 
-		return super.save(o, options).then((tag: TagEntity) => {
+		if (trimmedTitle) {
+			tagToSave.title = trimmedTitle.normalize('NFC');
+		}
+
+		// eslint-disable-next-line promise/prefer-await-to-then -- Old code before rule was applied
+		return super.save(tagToSave, options).then((tag: TagEntity) => {
 			if (options.dispatchUpdateAction) {
 				this.dispatch({
 					type: 'TAG_UPDATE_ONE',

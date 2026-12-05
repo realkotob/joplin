@@ -42,7 +42,7 @@ describe('persist', () => {
 	});
 
 	test('should load a layout', () => {
-		const layout: any = {
+		const layout: LayoutItem = {
 			key: 'root',
 			children: [
 				{

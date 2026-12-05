@@ -3,8 +3,6 @@ import Router from '../../utils/Router';
 import { RouteType } from '../../utils/types';
 import { AppContext } from '../../utils/types';
 import MarkdownIt = require('markdown-it');
-import markdownUtils from '@joplin/lib/markdownUtils';
-import config from '../../config';
 
 const router: Router = new Router(RouteType.Web);
 router.public = true;
@@ -13,9 +11,9 @@ router.get('terms', async (_path: SubPath, _ctx: AppContext) => {
 	const markdownIt = new MarkdownIt();
 	return markdownIt.render(`# **Joplin Cloud** usage terms and conditions
 
-Welcome to our website. If you continue to browse and use this website, you are agreeing to comply with and be bound by the following terms and conditions of use, which together with our privacy policy govern Cozic Ltd’s relationship with you in relation to this website. Cozic Ltd is the owner of this website, Joplin Cloud. If you disagree with any part of these terms and conditions, please do not use our website.
+Welcome to our website. If you continue to browse and use this website, you are agreeing to comply with and be bound by the following terms and conditions of use, which together with our privacy policy govern JOPLIN’s relationship with you in relation to this website. JOPLIN is the owner of this website, Joplin Cloud. If you disagree with any part of these terms and conditions, please do not use our website.
 
-The term ‘Joplin Cloud’ or ‘us’ or ‘we’ refers to the owner of the website whose registered office is 32 Greenfield Gardens, London, NW2 1HX. Our company registration number is 06547799. The term ‘you’ refers to the user or viewer of our website.
+The term ‘Joplin Cloud’ or ‘us’ or ‘we’ refers to the owner of the website whose registered office is 23 rue Saint Guillaume, 22000 Saint-Brieuc. SIREN: RCS Nancy 919 395 087. The term ‘you’ refers to the user or viewer of our website.
 
 The use of this website is subject to the following terms of use:
 
@@ -35,9 +33,7 @@ The use of this website is subject to the following terms of use:
 
 - From time to time, this website may also include links to other websites. These links are provided for your convenience to provide further information. They do not signify that we endorse the website(s). We have no responsibility for the content of the linked website(s).
 
-- Your use of this website and any dispute arising out of such use of the website is subject to the laws of England, Northern Ireland, Scotland and Wales.
-
-- Please contact us at [${markdownUtils.escapeTitleText(config().supportEmail)}](mailto:${markdownUtils.escapeLinkUrl(config().supportEmail)}) for any question.`);
+- Your use of this website and any dispute arising out of such use of the website is subject to the laws of France.`);
 });
 
 export default router;

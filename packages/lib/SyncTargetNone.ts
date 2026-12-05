@@ -1,6 +1,7 @@
 import { _ } from './locale.js';
 import BaseSyncTarget from './BaseSyncTarget';
 import { FileApi } from './file-api';
+import Synchronizer from './Synchronizer';
 
 export default class SyncTargetNone extends BaseSyncTarget {
 
@@ -25,6 +26,6 @@ export default class SyncTargetNone extends BaseSyncTarget {
 	}
 
 	protected async initSynchronizer() {
-		return null as any;
+		return null as unknown as Synchronizer;
 	}
 }

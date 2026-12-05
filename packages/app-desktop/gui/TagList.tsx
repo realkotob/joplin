@@ -1,18 +1,25 @@
 import * as React from 'react';
 import { useMemo } from 'react';
 import { AppState } from '../app.reducer';
+import TagItem from './TagItem';
+import { getCollator, getCollatorLocale } from '@joplin/lib/models/utils/getCollator';
 
-const { connect } = require('react-redux');
-const { themeStyle } = require('@joplin/lib/theme');
-const TagItem = require('./TagItem.min.js');
+import { connect } from 'react-redux';
+import { themeStyle } from '@joplin/lib/theme';
+
+interface TagData {
+	id: string;
+	title: string;
+}
 
 interface Props {
 	themeId: number;
-	style: any;
-	items: any[];
+	style: React.CSSProperties;
+	items: TagData[];
 }
 
 function TagList(props: Props) {
+	const collatorLocale = getCollatorLocale();
 	const style = useMemo(() => {
 		const theme = themeStyle(props.themeId);
 
@@ -29,19 +36,20 @@ function TagList(props: Props) {
 
 	const tags = useMemo(() => {
 		const output = props.items.slice();
-
-		output.sort((a: any, b: any) => {
-			return a.title < b.title ? -1 : +1;
+		const collator = getCollator(collatorLocale);
+		output.sort((a: TagData, b: TagData) => {
+			return collator.compare(a.title, b.title);
 		});
 
 		return output;
-	}, [props.items]);
+	}, [props.items, collatorLocale]);
 
 	const tagItems = useMemo(() => {
 		const output = [];
 		for (let i = 0; i < tags.length; i++) {
 			const props = {
 				title: tags[i].title,
+				id: tags[i].id,
 				key: tags[i].id,
 			};
 			output.push(<TagItem {...props} />);

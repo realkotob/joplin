@@ -12,7 +12,7 @@ export enum NotificationLevel {
 }
 
 export enum ItemType {
-    Item = 1,
+	Item = 1,
 	UserItem = 2,
 	User,
 }
@@ -33,6 +33,16 @@ export enum EventType {
 	TaskCompleted = 2,
 }
 
+export enum StripeEventStatus {
+	InProgress = 1,
+	Success = 2,
+	Errored = 3,
+}
+
+export enum BackupItemType {
+	UserAccount = 1,
+}
+
 export enum UserFlagType {
 	FailedPaymentWarning = 1,
 	FailedPaymentFinal = 2,
@@ -40,16 +50,18 @@ export enum UserFlagType {
 	AccountWithoutSubscription = 4,
 	SubscriptionCancelled = 5,
 	ManuallyDisabled = 6,
+	UserDeletionInProgress = 7,
 }
 
 export function userFlagTypeToLabel(t: UserFlagType): string {
 	const s: Record<UserFlagType, string> = {
-		[UserFlagType.FailedPaymentWarning]: 'Failed Payment (Warning)',
-		[UserFlagType.FailedPaymentFinal]: 'Failed Payment (Final)',
-		[UserFlagType.AccountOverLimit]: 'Account Over Limit',
-		[UserFlagType.AccountWithoutSubscription]: 'Account Without Subscription',
-		[UserFlagType.SubscriptionCancelled]: 'Subscription Cancelled',
-		[UserFlagType.ManuallyDisabled]: 'Manually Disabled',
+		[UserFlagType.FailedPaymentWarning]: 'Failed payment (Warning)',
+		[UserFlagType.FailedPaymentFinal]: 'Failed payment (Final)',
+		[UserFlagType.AccountOverLimit]: 'Account over limit',
+		[UserFlagType.AccountWithoutSubscription]: 'Account without subscription',
+		[UserFlagType.SubscriptionCancelled]: 'Subscription cancelled',
+		[UserFlagType.ManuallyDisabled]: 'Manually disabled',
+		[UserFlagType.UserDeletionInProgress]: 'User deletion in progress',
 	};
 
 	if (!s[t]) throw new Error(`Unknown flag type: ${t}`);
@@ -66,12 +78,21 @@ export function changeTypeToString(t: ChangeType): string {
 	if (t === ChangeType.Create) return 'create';
 	if (t === ChangeType.Update) return 'update';
 	if (t === ChangeType.Delete) return 'delete';
-	throw new Error(`Unkown type: ${t}`);
+	throw new Error(`Unknown type: ${t}`);
 }
+
+export const getDefaultValue = (tableName: string, colName: string): string|number|null => {
+	const table = databaseSchema[tableName];
+	if (!table) throw new Error(`Invalid table name: ${tableName}`);
+	const col = table[colName];
+	if (!col) throw new Error(`Invalid column name: ${tableName}.${colName}`);
+	return col.defaultValue;
+};
 
 export enum ShareType {
 	Note = 1, // When a note is shared via a public link
 	Folder = 3, // When a complete folder is shared with another Joplin Server user
+	PublishedFolder = 4, // When a folder is shared via a public link
 }
 
 export enum ShareUserStatus {
@@ -85,12 +106,17 @@ export interface WithDates {
 	created_time?: number;
 }
 
+export interface WithCreatedDate {
+	created_time?: number;
+}
+
 export interface WithUuid {
 	id?: Uuid;
 }
 
 interface DatabaseTableColumn {
 	type: string;
+	defaultValue: string | number | null;
 }
 
 interface DatabaseTable {
@@ -101,18 +127,40 @@ interface DatabaseTables {
 	[key: string]: DatabaseTable;
 }
 
+export enum TaskId {
+	// Don't re-use any of these numbers, always add to it, as the ID is used in
+	// the database
+	DeleteExpiredTokens = 1,
+	UpdateTotalSizes,
+	HandleOversizedAccounts,
+	HandleBetaUserEmails,
+	HandleFailedPaymentSubscriptions,
+	DeleteExpiredSessions,
+	CompressOldChanges,
+	ProcessUserDeletions,
+	AutoAddDisabledAccountsForDeletion,
+	ProcessOrphanedItems,
+	ProcessShares,
+	ProcessEmails,
+	LogHeartbeatMessage,
+	DeleteOldEvents,
+	DeleteExpiredAuthCodes,
+	DeleteArchivedBackups,
+}
+
 // AUTO-GENERATED-TYPES
-// Auto-generated using `npm run generate-types`
+// Auto-generated using `yarn generate-types`
 export interface Session extends WithDates, WithUuid {
 	user_id?: Uuid;
 	auth_code?: string;
+	application_id?: Uuid;
 }
 
 export interface File {
 	id?: Uuid;
 	owner_id?: Uuid;
 	name?: string;
-	content?: any;
+	content?: Buffer;
 	mime_type?: string;
 	size?: number;
 	is_directory?: number;
@@ -172,6 +220,7 @@ export interface Share extends WithDates, WithUuid {
 	folder_id?: Uuid;
 	note_id?: Uuid;
 	master_key_id?: Uuid;
+	recursive?: number;
 }
 
 export interface Change extends WithDates, WithUuid {
@@ -184,24 +233,11 @@ export interface Change extends WithDates, WithUuid {
 	user_id?: Uuid;
 }
 
-export interface Email extends WithDates {
-	id?: number;
-	recipient_name?: string;
-	recipient_email?: string;
-	recipient_id?: Uuid;
-	sender_id?: EmailSender;
-	subject?: string;
-	body?: string;
-	sent_time?: number;
-	sent_success?: number;
-	error?: string;
-	key?: string;
-}
-
 export interface Token extends WithDates {
 	id?: number;
 	value?: string;
 	user_id?: Uuid;
+	purpose?: string;
 }
 
 export interface Subscription {
@@ -214,23 +250,9 @@ export interface Subscription {
 	updated_time?: string;
 	created_time?: string;
 	is_deleted?: number;
-}
-
-export interface User extends WithDates, WithUuid {
-	email?: string;
-	password?: string;
-	full_name?: string;
-	is_admin?: number;
-	email_confirmed?: number;
-	must_set_password?: number;
-	account_type?: number;
-	can_upload?: number;
-	max_item_size?: number | null;
-	can_share_folder?: number | null;
-	can_share_note?: number | null;
-	max_total_item_size?: number | null;
-	total_item_size?: number;
-	enabled?: number;
+	trial_end?: number;
+	current_period_end?: number;
+	source?: string;
 }
 
 export interface UserFlag extends WithDates {
@@ -268,186 +290,367 @@ export interface Item extends WithDates, WithUuid {
 	content_storage_id?: number;
 }
 
+export interface UserDeletion extends WithDates {
+	id?: number;
+	user_id?: Uuid;
+	process_data?: number;
+	process_account?: number;
+	scheduled_time?: number;
+	start_time?: number;
+	end_time?: number;
+	success?: number;
+	error?: string;
+}
+
+export interface Email extends WithDates {
+	id?: number;
+	recipient_name?: string;
+	recipient_email?: string;
+	recipient_id?: Uuid;
+	sender_id?: EmailSender;
+	subject?: string;
+	body?: string;
+	sent_time?: number;
+	sent_success?: number;
+	error?: string;
+	key?: string;
+}
+
+export interface BackupItem extends WithCreatedDate {
+	id?: number;
+	type?: number;
+	key?: string;
+	user_id?: Uuid;
+	content?: Buffer;
+}
+
+export interface TaskState extends WithDates {
+	id?: number;
+	task_id?: TaskId;
+	running?: number;
+	enabled?: number;
+}
+
+export interface Application {
+	id?: Uuid;
+	user_id?: Uuid;
+	password?: string;
+	version?: string;
+	platform?: number;
+	ip?: string;
+	type?: number;
+	updated_time?: string;
+	created_time?: string;
+	last_access_time?: string;
+}
+
+export interface RecoveryCode {
+	id?: Uuid;
+	user_id?: Uuid;
+	code?: string;
+	is_used?: number;
+	updated_time?: string;
+	created_time?: string;
+}
+
+export interface User extends WithDates, WithUuid {
+	email?: string;
+	password?: string;
+	full_name?: string;
+	is_admin?: number;
+	email_confirmed?: number;
+	must_set_password?: number;
+	account_type?: number;
+	can_upload?: number;
+	max_item_size?: number | null;
+	can_share_folder?: number | null;
+	can_share_note?: number | null;
+	max_total_item_size?: number | null;
+	total_item_size?: number;
+	enabled?: number;
+	disabled_time?: number;
+	can_receive_folder?: number;
+	totp_secret?: string;
+	is_external?: number;
+	sso_auth_code?: string;
+	sso_auth_code_expire_at?: number;
+}
+
+export interface Change2 extends WithDates, WithUuid {
+	counter?: number;
+	item_id?: Uuid;
+	user_id?: Uuid;
+	item_name?: string;
+	previous_share_id?: Uuid;
+	item_type?: ItemType;
+	type?: ChangeType;
+}
+
+export interface StripeEvent extends WithDates, WithUuid {
+	stripe_id?: Uuid;
+	status?: StripeEventStatus;
+}
+
 export const databaseSchema: DatabaseTables = {
 	sessions: {
-		id: { type: 'string' },
-		user_id: { type: 'string' },
-		auth_code: { type: 'string' },
-		updated_time: { type: 'string' },
-		created_time: { type: 'string' },
+		id: { type: 'string', defaultValue: null },
+		user_id: { type: 'string', defaultValue: null },
+		auth_code: { type: 'string', defaultValue: '' },
+		updated_time: { type: 'string', defaultValue: null },
+		created_time: { type: 'string', defaultValue: null },
+		application_id: { type: 'string', defaultValue: 'null' },
 	},
 	files: {
-		id: { type: 'string' },
-		owner_id: { type: 'string' },
-		name: { type: 'string' },
-		content: { type: 'any' },
-		mime_type: { type: 'string' },
-		size: { type: 'number' },
-		is_directory: { type: 'number' },
-		is_root: { type: 'number' },
-		parent_id: { type: 'string' },
-		updated_time: { type: 'string' },
-		created_time: { type: 'string' },
-		source_file_id: { type: 'string' },
-		content_type: { type: 'number' },
-		content_id: { type: 'string' },
+		id: { type: 'string', defaultValue: null },
+		owner_id: { type: 'string', defaultValue: null },
+		name: { type: 'string', defaultValue: null },
+		content: { type: 'any', defaultValue: '' },
+		mime_type: { type: 'string', defaultValue: 'application/octet-stream' },
+		size: { type: 'number', defaultValue: 0 },
+		is_directory: { type: 'number', defaultValue: 0 },
+		is_root: { type: 'number', defaultValue: 0 },
+		parent_id: { type: 'string', defaultValue: '' },
+		updated_time: { type: 'string', defaultValue: null },
+		created_time: { type: 'string', defaultValue: null },
+		source_file_id: { type: 'string', defaultValue: '' },
+		content_type: { type: 'number', defaultValue: 1 },
+		content_id: { type: 'string', defaultValue: '' },
 	},
 	api_clients: {
-		id: { type: 'string' },
-		name: { type: 'string' },
-		secret: { type: 'string' },
-		updated_time: { type: 'string' },
-		created_time: { type: 'string' },
+		id: { type: 'string', defaultValue: null },
+		name: { type: 'string', defaultValue: null },
+		secret: { type: 'string', defaultValue: null },
+		updated_time: { type: 'string', defaultValue: null },
+		created_time: { type: 'string', defaultValue: null },
 	},
 	notifications: {
-		id: { type: 'string' },
-		owner_id: { type: 'string' },
-		level: { type: 'number' },
-		key: { type: 'string' },
-		message: { type: 'string' },
-		read: { type: 'number' },
-		canBeDismissed: { type: 'number' },
-		updated_time: { type: 'string' },
-		created_time: { type: 'string' },
+		id: { type: 'string', defaultValue: null },
+		owner_id: { type: 'string', defaultValue: null },
+		level: { type: 'number', defaultValue: null },
+		key: { type: 'string', defaultValue: null },
+		message: { type: 'string', defaultValue: null },
+		read: { type: 'number', defaultValue: 0 },
+		canBeDismissed: { type: 'number', defaultValue: 1 },
+		updated_time: { type: 'string', defaultValue: null },
+		created_time: { type: 'string', defaultValue: null },
 	},
 	share_users: {
-		id: { type: 'string' },
-		share_id: { type: 'string' },
-		user_id: { type: 'string' },
-		status: { type: 'number' },
-		updated_time: { type: 'string' },
-		created_time: { type: 'string' },
-		master_key: { type: 'string' },
+		id: { type: 'string', defaultValue: null },
+		share_id: { type: 'string', defaultValue: null },
+		user_id: { type: 'string', defaultValue: null },
+		status: { type: 'number', defaultValue: 0 },
+		updated_time: { type: 'string', defaultValue: null },
+		created_time: { type: 'string', defaultValue: null },
+		master_key: { type: 'string', defaultValue: '' },
 	},
 	user_items: {
-		id: { type: 'number' },
-		user_id: { type: 'string' },
-		item_id: { type: 'string' },
-		updated_time: { type: 'string' },
-		created_time: { type: 'string' },
+		id: { type: 'number', defaultValue: null },
+		user_id: { type: 'string', defaultValue: null },
+		item_id: { type: 'string', defaultValue: null },
+		updated_time: { type: 'string', defaultValue: null },
+		created_time: { type: 'string', defaultValue: null },
 	},
 	item_resources: {
-		id: { type: 'number' },
-		item_id: { type: 'string' },
-		resource_id: { type: 'string' },
+		id: { type: 'number', defaultValue: null },
+		item_id: { type: 'string', defaultValue: null },
+		resource_id: { type: 'string', defaultValue: null },
 	},
 	key_values: {
-		id: { type: 'number' },
-		key: { type: 'string' },
-		type: { type: 'number' },
-		value: { type: 'string' },
+		id: { type: 'number', defaultValue: null },
+		key: { type: 'string', defaultValue: null },
+		type: { type: 'number', defaultValue: null },
+		value: { type: 'string', defaultValue: null },
 	},
 	shares: {
-		id: { type: 'string' },
-		owner_id: { type: 'string' },
-		item_id: { type: 'string' },
-		type: { type: 'number' },
-		updated_time: { type: 'string' },
-		created_time: { type: 'string' },
-		folder_id: { type: 'string' },
-		note_id: { type: 'string' },
-		master_key_id: { type: 'string' },
+		id: { type: 'string', defaultValue: null },
+		owner_id: { type: 'string', defaultValue: null },
+		item_id: { type: 'string', defaultValue: null },
+		type: { type: 'number', defaultValue: null },
+		updated_time: { type: 'string', defaultValue: null },
+		created_time: { type: 'string', defaultValue: null },
+		folder_id: { type: 'string', defaultValue: '' },
+		note_id: { type: 'string', defaultValue: '' },
+		master_key_id: { type: 'string', defaultValue: '' },
+		recursive: { type: 'number', defaultValue: 0 },
 	},
 	changes: {
-		counter: { type: 'number' },
-		id: { type: 'string' },
-		item_type: { type: 'number' },
-		item_id: { type: 'string' },
-		item_name: { type: 'string' },
-		type: { type: 'number' },
-		updated_time: { type: 'string' },
-		created_time: { type: 'string' },
-		previous_item: { type: 'string' },
-		user_id: { type: 'string' },
-	},
-	emails: {
-		id: { type: 'number' },
-		recipient_name: { type: 'string' },
-		recipient_email: { type: 'string' },
-		recipient_id: { type: 'string' },
-		sender_id: { type: 'number' },
-		subject: { type: 'string' },
-		body: { type: 'string' },
-		sent_time: { type: 'string' },
-		sent_success: { type: 'number' },
-		error: { type: 'string' },
-		updated_time: { type: 'string' },
-		created_time: { type: 'string' },
-		key: { type: 'string' },
+		counter: { type: 'number', defaultValue: null },
+		id: { type: 'string', defaultValue: null },
+		item_type: { type: 'number', defaultValue: null },
+		item_id: { type: 'string', defaultValue: null },
+		item_name: { type: 'string', defaultValue: '' },
+		type: { type: 'number', defaultValue: null },
+		updated_time: { type: 'string', defaultValue: null },
+		created_time: { type: 'string', defaultValue: null },
+		previous_item: { type: 'string', defaultValue: '' },
+		user_id: { type: 'string', defaultValue: '' },
 	},
 	tokens: {
-		id: { type: 'number' },
-		value: { type: 'string' },
-		user_id: { type: 'string' },
-		updated_time: { type: 'string' },
-		created_time: { type: 'string' },
+		id: { type: 'number', defaultValue: null },
+		value: { type: 'string', defaultValue: null },
+		user_id: { type: 'string', defaultValue: '' },
+		purpose: { type: 'string', defaultValue: '' },
+		updated_time: { type: 'string', defaultValue: null },
+		created_time: { type: 'string', defaultValue: null },
 	},
 	subscriptions: {
-		id: { type: 'number' },
-		user_id: { type: 'string' },
-		stripe_user_id: { type: 'string' },
-		stripe_subscription_id: { type: 'string' },
-		last_payment_time: { type: 'string' },
-		last_payment_failed_time: { type: 'string' },
-		updated_time: { type: 'string' },
-		created_time: { type: 'string' },
-		is_deleted: { type: 'number' },
-	},
-	users: {
-		id: { type: 'string' },
-		email: { type: 'string' },
-		password: { type: 'string' },
-		full_name: { type: 'string' },
-		is_admin: { type: 'number' },
-		updated_time: { type: 'string' },
-		created_time: { type: 'string' },
-		email_confirmed: { type: 'number' },
-		must_set_password: { type: 'number' },
-		account_type: { type: 'number' },
-		can_upload: { type: 'number' },
-		max_item_size: { type: 'number' },
-		can_share_folder: { type: 'number' },
-		can_share_note: { type: 'number' },
-		max_total_item_size: { type: 'string' },
-		total_item_size: { type: 'string' },
-		enabled: { type: 'number' },
+		id: { type: 'number', defaultValue: null },
+		user_id: { type: 'string', defaultValue: null },
+		stripe_user_id: { type: 'string', defaultValue: null },
+		stripe_subscription_id: { type: 'string', defaultValue: null },
+		last_payment_time: { type: 'string', defaultValue: null },
+		last_payment_failed_time: { type: 'string', defaultValue: 0 },
+		updated_time: { type: 'string', defaultValue: null },
+		created_time: { type: 'string', defaultValue: null },
+		is_deleted: { type: 'number', defaultValue: 0 },
+		trial_end: { type: 'string', defaultValue: 0 },
+		current_period_end: { type: 'string', defaultValue: 0 },
+		source: { type: 'string', defaultValue: '' },
 	},
 	user_flags: {
-		id: { type: 'number' },
-		user_id: { type: 'string' },
-		type: { type: 'number' },
-		updated_time: { type: 'string' },
-		created_time: { type: 'string' },
+		id: { type: 'number', defaultValue: null },
+		user_id: { type: 'string', defaultValue: null },
+		type: { type: 'number', defaultValue: 0 },
+		updated_time: { type: 'string', defaultValue: null },
+		created_time: { type: 'string', defaultValue: null },
 	},
 	events: {
-		id: { type: 'string' },
-		counter: { type: 'number' },
-		type: { type: 'number' },
-		name: { type: 'string' },
-		created_time: { type: 'string' },
+		id: { type: 'string', defaultValue: null },
+		counter: { type: 'number', defaultValue: null },
+		type: { type: 'number', defaultValue: null },
+		name: { type: 'string', defaultValue: '' },
+		created_time: { type: 'string', defaultValue: null },
 	},
 	storages: {
-		id: { type: 'number' },
-		connection_string: { type: 'string' },
-		updated_time: { type: 'string' },
-		created_time: { type: 'string' },
+		id: { type: 'number', defaultValue: null },
+		connection_string: { type: 'string', defaultValue: null },
+		updated_time: { type: 'string', defaultValue: null },
+		created_time: { type: 'string', defaultValue: null },
 	},
 	items: {
-		id: { type: 'string' },
-		name: { type: 'string' },
-		mime_type: { type: 'string' },
-		updated_time: { type: 'string' },
-		created_time: { type: 'string' },
-		content: { type: 'any' },
-		content_size: { type: 'number' },
-		jop_id: { type: 'string' },
-		jop_parent_id: { type: 'string' },
-		jop_share_id: { type: 'string' },
-		jop_type: { type: 'number' },
-		jop_encryption_applied: { type: 'number' },
-		jop_updated_time: { type: 'string' },
-		owner_id: { type: 'string' },
-		content_storage_id: { type: 'number' },
+		id: { type: 'string', defaultValue: null },
+		name: { type: 'string', defaultValue: null },
+		mime_type: { type: 'string', defaultValue: 'application/octet-stream' },
+		updated_time: { type: 'string', defaultValue: null },
+		created_time: { type: 'string', defaultValue: null },
+		content: { type: 'any', defaultValue: '' },
+		content_size: { type: 'number', defaultValue: 0 },
+		jop_id: { type: 'string', defaultValue: '' },
+		jop_parent_id: { type: 'string', defaultValue: '' },
+		jop_share_id: { type: 'string', defaultValue: '' },
+		jop_type: { type: 'number', defaultValue: 0 },
+		jop_encryption_applied: { type: 'number', defaultValue: 0 },
+		jop_updated_time: { type: 'string', defaultValue: 0 },
+		owner_id: { type: 'string', defaultValue: null },
+		content_storage_id: { type: 'number', defaultValue: null },
+	},
+	user_deletions: {
+		id: { type: 'number', defaultValue: null },
+		user_id: { type: 'string', defaultValue: null },
+		process_data: { type: 'number', defaultValue: 0 },
+		process_account: { type: 'number', defaultValue: 0 },
+		scheduled_time: { type: 'string', defaultValue: null },
+		start_time: { type: 'string', defaultValue: 0 },
+		end_time: { type: 'string', defaultValue: 0 },
+		success: { type: 'number', defaultValue: 0 },
+		error: { type: 'string', defaultValue: '' },
+		updated_time: { type: 'string', defaultValue: null },
+		created_time: { type: 'string', defaultValue: null },
+	},
+	emails: {
+		id: { type: 'number', defaultValue: null },
+		recipient_name: { type: 'string', defaultValue: '' },
+		recipient_email: { type: 'string', defaultValue: '' },
+		recipient_id: { type: 'string', defaultValue: '' },
+		sender_id: { type: 'number', defaultValue: null },
+		subject: { type: 'string', defaultValue: null },
+		body: { type: 'string', defaultValue: null },
+		sent_time: { type: 'string', defaultValue: 0 },
+		sent_success: { type: 'number', defaultValue: 0 },
+		error: { type: 'string', defaultValue: '' },
+		updated_time: { type: 'string', defaultValue: null },
+		created_time: { type: 'string', defaultValue: null },
+		key: { type: 'string', defaultValue: '' },
+	},
+	backup_items: {
+		id: { type: 'number', defaultValue: null },
+		type: { type: 'number', defaultValue: null },
+		key: { type: 'string', defaultValue: null },
+		user_id: { type: 'string', defaultValue: '' },
+		content: { type: 'any', defaultValue: null },
+		created_time: { type: 'string', defaultValue: null },
+	},
+	task_states: {
+		id: { type: 'number', defaultValue: null },
+		task_id: { type: 'number', defaultValue: null },
+		running: { type: 'number', defaultValue: 0 },
+		enabled: { type: 'number', defaultValue: 1 },
+		updated_time: { type: 'string', defaultValue: null },
+		created_time: { type: 'string', defaultValue: null },
+	},
+	applications: {
+		id: { type: 'string', defaultValue: null },
+		user_id: { type: 'string', defaultValue: '' },
+		password: { type: 'string', defaultValue: '' },
+		version: { type: 'string', defaultValue: '' },
+		platform: { type: 'number', defaultValue: null },
+		ip: { type: 'string', defaultValue: null },
+		type: { type: 'number', defaultValue: null },
+		updated_time: { type: 'string', defaultValue: null },
+		created_time: { type: 'string', defaultValue: null },
+		last_access_time: { type: 'string', defaultValue: 0 },
+	},
+	recovery_codes: {
+		id: { type: 'string', defaultValue: null },
+		user_id: { type: 'string', defaultValue: '' },
+		code: { type: 'string', defaultValue: '' },
+		is_used: { type: 'number', defaultValue: 1 },
+		updated_time: { type: 'string', defaultValue: null },
+		created_time: { type: 'string', defaultValue: null },
+	},
+	users: {
+		id: { type: 'string', defaultValue: null },
+		email: { type: 'string', defaultValue: null },
+		password: { type: 'string', defaultValue: null },
+		full_name: { type: 'string', defaultValue: '' },
+		is_admin: { type: 'number', defaultValue: 0 },
+		updated_time: { type: 'string', defaultValue: null },
+		created_time: { type: 'string', defaultValue: null },
+		email_confirmed: { type: 'number', defaultValue: 0 },
+		must_set_password: { type: 'number', defaultValue: 0 },
+		account_type: { type: 'number', defaultValue: 0 },
+		can_upload: { type: 'number', defaultValue: 1 },
+		max_item_size: { type: 'number', defaultValue: null },
+		can_share_folder: { type: 'number', defaultValue: null },
+		can_share_note: { type: 'number', defaultValue: null },
+		max_total_item_size: { type: 'string', defaultValue: null },
+		total_item_size: { type: 'string', defaultValue: 0 },
+		enabled: { type: 'number', defaultValue: 1 },
+		disabled_time: { type: 'string', defaultValue: 0 },
+		can_receive_folder: { type: 'number', defaultValue: null },
+		totp_secret: { type: 'string', defaultValue: '' },
+		is_external: { type: 'number', defaultValue: 0 },
+		sso_auth_code: { type: 'string', defaultValue: '' },
+		sso_auth_code_expire_at: { type: 'string', defaultValue: 0 },
+	},
+	changes_2: {
+		counter: { type: 'number', defaultValue: null },
+		id: { type: 'string', defaultValue: null },
+		item_id: { type: 'string', defaultValue: null },
+		user_id: { type: 'string', defaultValue: '' },
+		item_name: { type: 'string', defaultValue: '' },
+		previous_share_id: { type: 'string', defaultValue: '' },
+		item_type: { type: 'number', defaultValue: null },
+		type: { type: 'number', defaultValue: null },
+		updated_time: { type: 'string', defaultValue: null },
+		created_time: { type: 'string', defaultValue: null },
+	},
+	stripe_events: {
+		id: { type: 'string', defaultValue: null },
+		stripe_id: { type: 'string', defaultValue: null },
+		created_time: { type: 'string', defaultValue: null },
+		updated_time: { type: 'string', defaultValue: null },
+		status: { type: 'number', defaultValue: null },
 	},
 };
 // AUTO-GENERATED-TYPES

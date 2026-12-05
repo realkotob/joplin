@@ -1,10 +1,12 @@
 import paginationToSql from './models/utils/paginationToSql';
-
 import Database from './database';
-import uuid from './uuid';
 import time from './time';
 import JoplinDatabase, { TableField } from './JoplinDatabase';
-const Mutex = require('async-mutex').Mutex;
+import { LoadOptions, SaveOptions } from './models/utils/types';
+import ActionLogger, { ItemActionType as ItemActionType } from './utils/ActionLogger';
+import { BaseItemEntity, SqlQuery } from './services/database/types';
+import uuid from './uuid';
+import { Mutex } from 'async-mutex';
 
 // New code should make use of this enum
 export enum ModelType {
@@ -24,6 +26,19 @@ export enum ModelType {
 	Migration = 14,
 	SmartFilter = 15,
 	Command = 16,
+	NoteEmbedding = 17,
+	ConflictNoteState = 18,
+	ChatConversation = 19,
+	ChatMessage = 20,
+}
+
+export interface SearchOptions {
+	fields?: string | string[];
+	conditions?: string[];
+	conditionsParams?: (string | number | boolean)[];
+	titlePattern?: string;
+	limit?: number;
+	order?: { by: string; dir: string }[];
 }
 
 export interface DeleteOptions {
@@ -37,6 +52,20 @@ export interface DeleteOptions {
 	// sync, we don't need to track the deletion, because the operation doesn't
 	// need to applied again on next sync.
 	trackDeleted?: boolean;
+
+	disableReadOnlyCheck?: boolean;
+
+	// Used for logging
+	sourceDescription?: string|ActionLogger;
+
+	// Tells whether the deleted item should be moved to the trash. By default
+	// it is permanently deleted.
+	toTrash?: boolean;
+
+	// If the item is to be moved to the trash, tell what should be the new
+	// parent. By default the item will be moved at the root of the trash. Note
+	// that caller must ensure that this parent ID is a deleted folder.
+	toTrashParentId?: string;
 }
 
 class BaseModel {
@@ -44,7 +73,7 @@ class BaseModel {
 	// TODO: This ancient part of Joplin about model types is a bit of a
 	// mess and should be refactored properly.
 
-	public static typeEnum_: any[] = [
+	public static typeEnum_: [string, ModelType][] = [
 		['TYPE_NOTE', ModelType.Note],
 		['TYPE_FOLDER', ModelType.Folder],
 		['TYPE_SETTING', ModelType.Setting],
@@ -61,7 +90,13 @@ class BaseModel {
 		['TYPE_MIGRATION', ModelType.Migration],
 		['TYPE_SMART_FILTER', ModelType.SmartFilter],
 		['TYPE_COMMAND', ModelType.Command],
+		['TYPE_NOTE_EMBEDDING', ModelType.NoteEmbedding],
+		['TYPE_CONFLICT_NOTE_STATE', ModelType.ConflictNoteState],
+		['TYPE_CHAT_CONVERSATION', ModelType.ChatConversation],
+		['TYPE_CHAT_MESSAGE', ModelType.ChatMessage],
 	];
+
+	private static uuidGenerator: ()=> string = uuid.create;
 
 	public static TYPE_NOTE = ModelType.Note;
 	public static TYPE_FOLDER = ModelType.Folder;
@@ -79,25 +114,31 @@ class BaseModel {
 	public static TYPE_MIGRATION = ModelType.Migration;
 	public static TYPE_SMART_FILTER = ModelType.SmartFilter;
 	public static TYPE_COMMAND = ModelType.Command;
+	public static TYPE_NOTE_EMBEDDING = ModelType.NoteEmbedding;
+	public static TYPE_CONFLICT_NOTE_STATE = ModelType.ConflictNoteState;
+	public static TYPE_CHAT_CONVERSATION = ModelType.ChatConversation;
+	public static TYPE_CHAT_MESSAGE = ModelType.ChatMessage;
 
+	// eslint-disable-next-line @typescript-eslint/no-unsafe-function-type -- Set by the app to redux dispatch; per-app action types diverge so the function is typed loosely here
 	public static dispatch: Function = function() {};
-	private static saveMutexes_: any = {};
+	private static saveMutexes_: Record<string, { acquire: ()=> Promise<()=> void> }> = {};
 
 	private static db_: JoplinDatabase;
 
-	static modelType(): ModelType {
+	public static modelType(): ModelType {
 		throw new Error('Must be overriden');
 	}
 
-	static tableName(): string {
+	public static tableName(): string {
 		throw new Error('Must be overriden');
 	}
 
-	static setDb(db: any) {
+	public static setDb(db: JoplinDatabase) {
 		this.db_ = db;
 	}
 
-	static addModelMd(model: any): any {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- model is any BaseItemEntity subclass or an array of them; adds `type_` and returns the augmented value
+	public static addModelMd(model: any): any {
 		if (!model) return model;
 
 		if (Array.isArray(model)) {
@@ -107,62 +148,68 @@ class BaseModel {
 			}
 			return output;
 		} else {
-			model = Object.assign({}, model);
+			model = { ...model };
 			model.type_ = this.modelType();
 			return model;
 		}
 	}
 
-	static logger() {
+	public static logger() {
 		return this.db().logger();
 	}
 
-	static useUuid() {
+	public static useUuid() {
 		return false;
 	}
 
-	static byId(items: any[], id: string) {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- byId is overridden by subclasses (Folder.byId returns FolderEntity) — narrowing the base forces subclass return-type incompatibility
+	public static byId(items: any[], id: string) {
 		for (let i = 0; i < items.length; i++) {
-			if (items[i].id == id) return items[i];
+			if (items[i].id === id) return items[i];
 		}
 		return null;
 	}
 
-	static defaultValues(fieldNames: string[]) {
-		const output: any = {};
+	public static defaultValues(fieldNames: string[]) {
+		const output: Record<string, unknown> = {};
 		for (const n of fieldNames) {
 			output[n] = this.db().fieldDefaultValue(this.tableName(), n);
 		}
 		return output;
 	}
 
-	static modelIndexById(items: any[], id: string) {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- See byId above
+	public static modelIndexById(items: any[], id: string) {
 		for (let i = 0; i < items.length; i++) {
-			if (items[i].id == id) return i;
+			if (items[i].id === id) return i;
 		}
 		return -1;
 	}
 
-	static modelsByIds(items: any[], ids: string[]) {
+	public static modelsByIds<T extends BaseItemEntity>(items: T[], ids: string[]): T[] {
 		const output = [];
-		for (let i = 0; i < items.length; i++) {
-			if (ids.indexOf(items[i].id) >= 0) {
-				output.push(items[i]);
+
+		// Prefer a `Set` to using `ids.includes` -- this gives a better running time.
+		const idSet = new Set(ids);
+		for (const item of items) {
+			if (idSet.has(item.id)) {
+				output.push(item);
 			}
 		}
+
 		return output;
 	}
 
 	// Prefer the use of this function to compare IDs as it handles the case where
 	// one ID is null and the other is "", in which case they are actually considered to be the same.
-	static idsEqual(id1: string, id2: string) {
+	public static idsEqual(id1: string, id2: string) {
 		if (!id1 && !id2) return true;
 		if (!id1 && !!id2) return false;
 		if (!!id1 && !id2) return false;
 		return id1 === id2;
 	}
 
-	static modelTypeToName(type: number) {
+	public static modelTypeToName(type: number) {
 		for (let i = 0; i < BaseModel.typeEnum_.length; i++) {
 			const e = BaseModel.typeEnum_[i];
 			if (e[1] === type) return e[0].substr(5).toLowerCase();
@@ -170,7 +217,7 @@ class BaseModel {
 		throw new Error(`Unknown model type: ${type}`);
 	}
 
-	static modelNameToType(name: string) {
+	public static modelNameToType(name: string) {
 		for (let i = 0; i < BaseModel.typeEnum_.length; i++) {
 			const e = BaseModel.typeEnum_[i];
 			const eName = e[0].substr(5).toLowerCase();
@@ -179,12 +226,12 @@ class BaseModel {
 		throw new Error(`Unknown model name: ${name}`);
 	}
 
-	static hasField(name: string) {
+	public static hasField(name: string) {
 		const fields = this.fieldNames();
 		return fields.indexOf(name) >= 0;
 	}
 
-	static fieldNames(withPrefix: boolean = false) {
+	public static fieldNames(withPrefix: string|boolean = false) {
 		const output = this.db().tableFieldNames(this.tableName());
 		if (!withPrefix) return output;
 
@@ -197,20 +244,22 @@ class BaseModel {
 		return temp;
 	}
 
-	static fieldType(name: string, defaultValue: any = null) {
+	public static fieldType(name: string, defaultValue: number = null) {
 		const fields = this.fields();
 		for (let i = 0; i < fields.length; i++) {
-			if (fields[i].name == name) return fields[i].type;
+			if (fields[i].name === name) return fields[i].type;
 		}
 		if (defaultValue !== null) return defaultValue;
 		throw new Error(`Unknown field: ${name}`);
 	}
 
-	static fields(): TableField[] {
+	public static fields(): TableField[] {
 		return this.db().tableFields(this.tableName());
 	}
 
-	static removeUnknownFields(model: any) {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- model is any per-table entity (ResourceEntity, NoteEntity, etc.); narrowing forces casts at callers like shim-init-node
+	public static removeUnknownFields(model: any) {
+		// eslint-disable-next-line @typescript-eslint/no-explicit-any -- See above
 		const newModel: any = {};
 		for (const n in model) {
 			if (!model.hasOwnProperty(n)) continue;
@@ -220,9 +269,10 @@ class BaseModel {
 		return newModel;
 	}
 
-	static new() {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Returns a per-table entity object built from field defaults; subclass callers consume it as their specific entity
+	public static new(): any {
 		const fields = this.fields();
-		const output: any = {};
+		const output: Record<string, unknown> = {};
 		for (let i = 0; i < fields.length; i++) {
 			const f = fields[i];
 			output[f.name] = f.default;
@@ -230,11 +280,12 @@ class BaseModel {
 		return output;
 	}
 
-	static modOptions(options: any) {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- options is a SaveOptions bag with per-model extras (isNew/oldItem/changeSource/etc.); reassigned and augmented by callers
+	public static modOptions(options: any) {
 		if (!options) {
 			options = {};
 		} else {
-			options = Object.assign({}, options);
+			options = { ...options };
 		}
 		if (!('isNew' in options)) options.isNew = 'auto';
 		if (!('autoTimestamp' in options)) options.autoTimestamp = true;
@@ -242,34 +293,41 @@ class BaseModel {
 		return options;
 	}
 
-	static count(options: any = null) {
+	public static count(options: { where?: string } = null) {
 		if (!options) options = {};
 		let sql = `SELECT count(*) as total FROM \`${this.tableName()}\``;
 		if (options.where) sql += ` WHERE ${options.where}`;
 		return this.db()
 			.selectOne(sql)
-			.then((r: any) => {
+		// eslint-disable-next-line promise/prefer-await-to-then -- Old code before rule was applied
+			.then((r: { total?: number } | null) => {
 				return r ? r['total'] : 0;
 			});
 	}
 
-	static load(id: string, options: any = null) {
+	public static load(id: string, options: LoadOptions = null) {
 		return this.loadByField('id', id, options);
 	}
 
-	static shortId(id: string) {
+	public static shortId(id: string) {
 		return id.substr(0, 5);
 	}
 
-	static loadByPartialId(partialId: string) {
+	public static loadByPartialId(partialId: string) {
 		return this.modelSelectAll(`SELECT * FROM \`${this.tableName()}\` WHERE \`id\` LIKE ?`, [`${partialId}%`]);
 	}
 
-	static applySqlOptions(options: any, sql: string, params: any[] = null) {
+	public static applySqlOptions(options: LoadOptions, sql: string, params: (string | number | boolean)[] = null) {
 		if (!options) options = {};
 
 		if (options.order && options.order.length) {
-			sql += ` ORDER BY ${paginationToSql(options)}`;
+			sql += ` ORDER BY ${paginationToSql({
+				limit: options.limit,
+				// eslint-disable-next-line @typescript-eslint/no-explicit-any -- LoadOptions.order has dir: string (matches ASC/DESC at runtime); PaginationOrder.dir is the literal union
+				order: options.order as any,
+				page: 1,
+				caseInsensitive: options.caseInsensitive,
+			})}`;
 		}
 
 		if (options.limit) sql += ` LIMIT ${options.limit}`;
@@ -277,18 +335,18 @@ class BaseModel {
 		return { sql: sql, params: params };
 	}
 
-	static async allIds(options: any = null) {
+	public static async allIds(options: LoadOptions = null) {
 		const q = this.applySqlOptions(options, `SELECT id FROM \`${this.tableName()}\``);
-		const rows = await this.db().selectAll(q.sql, q.params);
-		return rows.map((r: any) => r.id);
+		const rows: { id: string }[] = await this.db().selectAll(q.sql, q.params);
+		return rows.map(r => r.id);
 	}
 
-	static async all(options: any = null) {
+	public static async all(options: LoadOptions = null) {
 		if (!options) options = {};
 		if (!options.fields) options.fields = '*';
 
 		let sql = `SELECT ${this.db().escapeFields(options.fields)} FROM \`${this.tableName()}\``;
-		let params: any[] = [];
+		let params: (string | number | boolean)[] = [];
 		if (options.where) {
 			sql += ` WHERE ${options.where}`;
 			if (options.whereParams) params = params.concat(options.whereParams);
@@ -298,23 +356,27 @@ class BaseModel {
 		return this.modelSelectAll(q.sql, q.params);
 	}
 
-	static async byIds(ids: string[], options: any = null) {
+	public static escapeIdsForSql(ids: string[]) {
+		return this.db().escapeValues(ids).join(', ');
+	}
+
+	public static async byIds(ids: string[], options: LoadOptions = null) {
 		if (!ids.length) return [];
 		if (!options) options = {};
 		if (!options.fields) options.fields = '*';
 
 		let sql = `SELECT ${this.db().escapeFields(options.fields)} FROM \`${this.tableName()}\``;
-		sql += ` WHERE id IN ("${ids.join('","')}")`;
+		sql += ` WHERE id IN (${this.escapeIdsForSql(ids)})`;
 		const q = this.applySqlOptions(options, sql);
 		return this.modelSelectAll(q.sql);
 	}
 
-	static async search(options: any = null) {
+	public static async search(options: SearchOptions = null) {
 		if (!options) options = {};
 		if (!options.fields) options.fields = '*';
 
 		const conditions = options.conditions ? options.conditions.slice(0) : [];
-		const params = options.conditionsParams ? options.conditionsParams.slice(0) : [];
+		const params: (string | number | boolean)[] = options.conditionsParams ? options.conditionsParams.slice(0) : [];
 
 		if (options.titlePattern) {
 			const pattern = options.titlePattern.replace(/\*/g, '%');
@@ -331,25 +393,53 @@ class BaseModel {
 		return this.modelSelectAll(query.sql, query.params);
 	}
 
-	static modelSelectOne(sql: string, params: any[] = null) {
+	public static async modelSelectOne(sqlOrSqlQuery: string | SqlQuery, params: (string | number | boolean)[] = null) {
 		if (params === null) params = [];
-		return this.db()
-			.selectOne(sql, params)
-			.then((model: any) => {
-				return this.filter(this.addModelMd(model));
-			});
+		let sql = '';
+
+		if (typeof sqlOrSqlQuery !== 'string') {
+			sql = sqlOrSqlQuery.sql;
+			params = sqlOrSqlQuery.params ? sqlOrSqlQuery.params : [];
+		} else {
+			sql = sqlOrSqlQuery;
+		}
+
+		try {
+			const model = await this.db().selectOne(sql, params);
+			return this.filter(this.addModelMd(model));
+		} catch (error) {
+			error.message = `On query ${JSON.stringify({ sql, params })}: ${error.message}`;
+			throw error;
+		}
 	}
 
-	static modelSelectAll(sql: string, params: any[] = null) {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- T defaults to any so untyped callers (which return per-entity rows narrowed at use site) still compile
+	public static async modelSelectAll<T = any>(sqlOrSqlQuery: string | SqlQuery, params: (string | number | boolean)[] = null): Promise<T[]> {
 		if (params === null) params = [];
-		return this.db()
-			.selectAll(sql, params)
-			.then((models: any[]) => {
-				return this.filterArray(this.addModelMd(models));
-			});
+		let sql = '';
+
+		if (typeof sqlOrSqlQuery !== 'string') {
+			sql = sqlOrSqlQuery.sql;
+			params = sqlOrSqlQuery.params ? sqlOrSqlQuery.params : [];
+		} else {
+			sql = sqlOrSqlQuery;
+		}
+
+		try {
+			const models = await this.db().selectAll(sql, params);
+			return this.filterArray(this.addModelMd(models)) as T[];
+		} catch (error) {
+			error.message = `On query ${JSON.stringify({ sql, params })}: ${error.message}`;
+			throw error;
+		}
 	}
 
-	static loadByField(fieldName: string, fieldValue: any, options: any = null) {
+	protected static selectFields(options: LoadOptions): string {
+		if (!options || !options.fields) return '*';
+		return this.db().escapeFieldsToString(options.fields);
+	}
+
+	public static loadByField(fieldName: string, fieldValue: string | number | boolean, options: LoadOptions = null) {
 		if (!options) options = {};
 		if (!('caseInsensitive' in options)) options.caseInsensitive = false;
 		if (!options.fields) options.fields = '*';
@@ -358,12 +448,12 @@ class BaseModel {
 		return this.modelSelectOne(sql, [fieldValue]);
 	}
 
-	static loadByFields(fields: any, options: any = null) {
+	public static loadByFields(fields: Record<string, string | number | boolean>, options: LoadOptions = null) {
 		if (!options) options = {};
 		if (!('caseInsensitive' in options)) options.caseInsensitive = false;
 		if (!options.fields) options.fields = '*';
 		const whereSql = [];
-		const params = [];
+		const params: (string | number | boolean)[] = [];
 		for (const fieldName in fields) {
 			whereSql.push(`\`${fieldName}\` = ?`);
 			params.push(fields[fieldName]);
@@ -373,12 +463,13 @@ class BaseModel {
 		return this.modelSelectOne(sql, params);
 	}
 
-	static loadByTitle(fieldValue: any) {
+	public static loadByTitle(fieldValue: string) {
 		return this.modelSelectOne(`SELECT * FROM \`${this.tableName()}\` WHERE \`title\` = ?`, [fieldValue]);
 	}
 
-	static diffObjects(oldModel: any, newModel: any) {
-		const output: any = {};
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- old/new models are per-table entities (NoteEntity, FolderEntity, etc.); diff iterates dynamically over keys
+	public static diffObjects(oldModel: any, newModel: any) {
+		const output: Record<string, unknown> = {};
 		const fields = this.diffObjectsFields(oldModel, newModel);
 		for (let i = 0; i < fields.length; i++) {
 			output[fields[i]] = newModel[fields[i]];
@@ -387,11 +478,12 @@ class BaseModel {
 		return output;
 	}
 
-	static diffObjectsFields(oldModel: any, newModel: any) {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- See diffObjects above
+	public static diffObjectsFields(oldModel: any, newModel: any) {
 		const output = [];
 		for (const n in newModel) {
 			if (!newModel.hasOwnProperty(n)) continue;
-			if (n == 'type_') continue;
+			if (n === 'type_') continue;
 			if (!(n in oldModel) || newModel[n] !== oldModel[n]) {
 				output.push(n);
 			}
@@ -399,15 +491,16 @@ class BaseModel {
 		return output;
 	}
 
-	static modelsAreSame(oldModel: any, newModel: any) {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- See diffObjects above
+	public static modelsAreSame(oldModel: any, newModel: any) {
 		const diff = this.diffObjects(oldModel, newModel);
 		delete diff.type_;
 		return !Object.getOwnPropertyNames(diff).length;
 	}
 
-	static saveMutex(modelOrId: any) {
+	public static saveMutex(modelOrId: string | { id?: string } | null) {
 		const noLockMutex = {
-			acquire: function(): any {
+			acquire: function(): null {
 				return null;
 			},
 		};
@@ -426,7 +519,7 @@ class BaseModel {
 		return mutex;
 	}
 
-	static releaseSaveMutex(modelOrId: any, release: Function) {
+	public static releaseSaveMutex(modelOrId: string | { id?: string } | null, release: ()=> void) {
 		if (!release) return;
 		if (!modelOrId) return release();
 
@@ -441,8 +534,9 @@ class BaseModel {
 		release();
 	}
 
-	static saveQuery(o: any, options: any) {
-		let temp: any = {};
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- o is a per-table entity (NoteEntity/FolderEntity/...) being prepared for save; options is a SaveOptions bag with isNew/fields/autoTimestamp
+	public static saveQuery(o: any, options: any) {
+		let temp: Record<string, unknown> = {};
 		const fieldNames = this.fieldNames();
 		for (let i = 0; i < fieldNames.length; i++) {
 			const n = fieldNames[i];
@@ -454,7 +548,7 @@ class BaseModel {
 		// be part of the final list of fields if autoTimestamp is on.
 		// id also will stay.
 		if (!options.isNew && options.fields) {
-			const filtered: any = {};
+			const filtered: Record<string, unknown> = {};
 			for (const k in temp) {
 				if (!temp.hasOwnProperty(k)) continue;
 				if (k !== 'id' && options.fields.indexOf(k) < 0) continue;
@@ -466,6 +560,7 @@ class BaseModel {
 		o = temp;
 
 		let modelId = temp.id;
+		// eslint-disable-next-line @typescript-eslint/no-explicit-any -- query is a Database.insertQuery/updateQuery result with sql/params plus extras (nextQueries, options); shape is heterogeneous
 		let query: any = {};
 
 		const timeNow = time.unixMs();
@@ -487,7 +582,7 @@ class BaseModel {
 
 		if (options.isNew) {
 			if (this.useUuid() && !o.id) {
-				modelId = uuid.create();
+				modelId = this.generateUuid();
 				o.id = modelId;
 			}
 
@@ -506,7 +601,7 @@ class BaseModel {
 			query = Database.insertQuery(this.tableName(), o);
 		} else {
 			const where = { id: o.id };
-			const temp = Object.assign({}, o);
+			const temp = { ...o };
 			delete temp.id;
 
 			query = Database.updateQuery(this.tableName(), temp, where);
@@ -518,18 +613,34 @@ class BaseModel {
 		return query;
 	}
 
-	static userSideValidation(o: any) {
-		if (o.id && !o.id.match(/^[a-f0-9]{32}$/)) {
+	public static userSideValidation(o: Record<string, unknown>) {
+		if (typeof o.id === 'string' && !o.id.match(/^[a-f0-9]{32}$/)) {
 			throw new Error('Validation error: ID must a 32-characters lowercase hexadecimal string');
 		}
 
-		const timestamps = ['user_updated_time', 'user_created_time'];
+		const timestamps = ['user_updated_time', 'user_created_time'] as const;
 		for (const k of timestamps) {
-			if ((k in o) && (typeof o[k] !== 'number' || isNaN(o[k]) || o[k] < 0)) throw new Error('Validation error: user_updated_time and user_created_time must be numbers greater than 0');
+			if ((k in o) && (typeof o[k] !== 'number' || isNaN(o[k] as number) || (o[k] as number) < 0)) throw new Error('Validation error: user_updated_time and user_created_time must be numbers greater than 0');
+		}
+
+		const maxTitleLength = 4096;
+		if (typeof o.title === 'string' && o.title.length > maxTitleLength) {
+			throw new Error(`Validation error: title must be ${maxTitleLength} characters or less`);
+		}
+
+		// Null bytes break Joplin's serialised note format and can cause silent
+		// truncation in some HTTP clients (notably React Native on iOS).
+		const nul = String.fromCharCode(0);
+		for (const k of Object.keys(o)) {
+			const v = o[k];
+			if (typeof v === 'string' && v.includes(nul)) {
+				throw new Error(`Validation error: ${k} cannot contain a null byte`);
+			}
 		}
 	}
 
-	static async save(o: any, options: any = null) {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- o is any BaseItemEntity subclass being saved; subclasses override save() with stricter per-entity types
+	public static async save(o: any, options: SaveOptions = null) {
 		// When saving, there's a mutex per model ID. This is because the model returned from this function
 		// is basically its input `o` (instead of being read from the database, for performance reasons).
 		// This works well in general except if that model is saved simultaneously in two places. In that
@@ -539,43 +650,46 @@ class BaseModel {
 
 		const mutexRelease = await this.saveMutex(o).acquire();
 
-		options = this.modOptions(options);
-		options.isNew = this.isNew(o, options);
-
-		// Diff saving is an optimisation which takes a new version of the item and an old one,
-		// do a diff and save only this diff. IMPORTANT: When using this make sure that both
-		// models have been normalised using ItemClass.filter()
-		const isDiffSaving = options && options.oldItem && !options.isNew;
-
-		if (isDiffSaving) {
-			const newObject = BaseModel.diffObjects(options.oldItem, o);
-			newObject.type_ = o.type_;
-			newObject.id = o.id;
-			o = newObject;
-		}
-
-		o = this.filter(o);
-
-		if (options.userSideValidation) {
-			this.userSideValidation(o);
-		}
-
-		let queries = [];
-		const saveQuery = this.saveQuery(o, options);
-		const modelId = saveQuery.id;
-
-		queries.push(saveQuery);
-
-		if (options.nextQueries && options.nextQueries.length) {
-			queries = queries.concat(options.nextQueries);
-		}
-
 		let output = null;
 
+		// The try must cover everything after the mutex acquire: a throw from userSideValidation
+		// or saveQuery would otherwise leak the mutex and hang every later save of the same item.
 		try {
+			options = this.modOptions(options);
+			const isNew = this.isNew(o, options);
+			options.isNew = isNew;
+
+			// Diff saving is an optimisation which takes a new version of the item and an old one,
+			// do a diff and save only this diff. IMPORTANT: When using this make sure that both
+			// models have been normalised using ItemClass.filter()
+			const isDiffSaving = options && options.oldItem && !options.isNew;
+
+			if (isDiffSaving) {
+				const newObject = BaseModel.diffObjects(options.oldItem, o);
+				newObject.type_ = o.type_;
+				newObject.id = o.id;
+				o = newObject;
+			}
+
+			o = this.filter(o);
+
+			if (options.userSideValidation) {
+				this.userSideValidation(o);
+			}
+
+			let queries = [];
+			const saveQuery = this.saveQuery(o, options);
+			const modelId = saveQuery.id;
+
+			queries.push(saveQuery);
+
+			if (options.nextQueries && options.nextQueries.length) {
+				queries = queries.concat(options.nextQueries);
+			}
+
 			await this.db().transactionExecBatch(queries);
 
-			o = Object.assign({}, o);
+			o = { ...o };
 			if (modelId) o.id = modelId;
 			if ('updated_time' in saveQuery.modObject) o.updated_time = saveQuery.modObject.updated_time;
 			if ('created_time' in saveQuery.modObject) o.created_time = saveQuery.modObject.created_time;
@@ -599,7 +713,7 @@ class BaseModel {
 		return output;
 	}
 
-	static isNew(object: any, options: any) {
+	public static isNew(object: { id?: string }, options: { isNew?: boolean | 'auto' }) {
 		if (options && 'isNew' in options) {
 			// options.isNew can be "auto" too
 			if (options.isNew === true) return true;
@@ -609,7 +723,8 @@ class BaseModel {
 		return !object.id;
 	}
 
-	static filterArray(models: any[]) {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- models is an array of per-table entities; filter() casts SQL values to JS types in-place
+	public static filterArray(models: any[]) {
 		const output = [];
 		for (let i = 0; i < models.length; i++) {
 			output.push(this.filter(models[i]));
@@ -617,10 +732,14 @@ class BaseModel {
 		return output;
 	}
 
-	static filter(model: any) {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- See filterArray; iterates dynamically over entity fields
+	public static filter(model: any) {
 		if (!model) return model;
 
-		const output = Object.assign({}, model);
+		const output = { ...model };
+		if (this.hasField('is_locked') && output.hasOwnProperty('is_locked') && (output.is_locked === null || output.is_locked === undefined)) output.is_locked = 0;
+		if (this.hasField('extracted_resource_ids') && output.hasOwnProperty('extracted_resource_ids') && (output.extracted_resource_ids === null || output.extracted_resource_ids === undefined)) output.extracted_resource_ids = '';
+
 		for (const n in output) {
 			if (!output.hasOwnProperty(n)) continue;
 
@@ -640,24 +759,37 @@ class BaseModel {
 		return output;
 	}
 
-	static delete(id: string) {
+	public static delete(id: string, options?: DeleteOptions) {
 		if (!id) throw new Error('Cannot delete object without an ID');
+		ActionLogger.from(options?.sourceDescription).log(ItemActionType.Delete, id);
+
 		return this.db().exec(`DELETE FROM ${this.tableName()} WHERE id = ?`, [id]);
 	}
 
-	static async batchDelete(ids: string[], options: DeleteOptions = null) {
+	public static async batchDelete(ids: string[], options?: DeleteOptions) {
 		if (!ids.length) return;
+		ActionLogger.from(options?.sourceDescription).log(ItemActionType.Delete, ids);
+
 		options = this.modOptions(options);
 		const idFieldName = options.idFieldName ? options.idFieldName : 'id';
-		const sql = `DELETE FROM ${this.tableName()} WHERE ${idFieldName} IN ("${ids.join('","')}")`;
+		const sql = `DELETE FROM ${this.tableName()} WHERE ${idFieldName} IN (${this.escapeIdsForSql(ids)})`;
 		await this.db().exec(sql);
 	}
 
-	static db() {
+	public static db() {
 		if (!this.db_) throw new Error('Accessing database before it has been initialised');
 		return this.db_;
 	}
 
+	public static generateUuid() {
+		return this.uuidGenerator();
+	}
+
+	public static setIdGenerator(generator: ()=> string) {
+		const previous = this.uuidGenerator;
+		this.uuidGenerator = generator;
+		return previous;
+	}
 	// static isReady() {
 	// 	return !!this.db_;
 	// }
@@ -665,7 +797,7 @@ class BaseModel {
 
 for (let i = 0; i < BaseModel.typeEnum_.length; i++) {
 	const e = BaseModel.typeEnum_[i];
-	(BaseModel as any)[e[0]] = e[1];
+	(BaseModel as unknown as Record<string, ModelType>)[e[0]] = e[1];
 }
 
 export default BaseModel;

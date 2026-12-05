@@ -1,68 +1,127 @@
 import time from './time';
 import Setting from './models/Setting';
-import { filename, fileExtension } from './path-utils';
+import { basename, filename, fileExtension, rtrimSlashes } from './path-utils';
 const md5 = require('md5');
+import resolvePathWithinDir from './utils/resolvePathWithinDir';
+import { Buffer } from 'buffer';
 
 export interface Stat {
-	birthtime: number;
-	mtime: number;
+	birthtime: Date;
+	mtime: Date;
 	isDirectory(): boolean;
 	path: string;
 	size: number;
 }
 
 export interface ReadDirStatsOptions {
-	recursive: boolean;
+	recursive?: boolean;
 }
+
+export interface RemoveOptions {
+	recursive?: boolean;
+}
+
+export interface ArchiveExtractOptions {
+	source: string;
+	extractTo: string;
+}
+
+export interface ZipEntry {
+	entryName: string;
+	name: string;
+}
+
+// Node fs uses a number; react-native uses a number; web uses a custom object — keep this loose at the base.
+export type FileHandle = unknown;
+
+export interface TarOptions {
+	strict?: boolean;
+	portable?: boolean;
+	file: string;
+	cwd: string;
+}
+
 
 export default class FsDriverBase {
 
 	public async stat(_path: string): Promise<Stat> {
-		throw new Error('Not implemented');
+		throw new Error('Not implemented: stat()');
 	}
 
-	public async readFile(_path: string, _encoding: string = 'utf8'): Promise<any> {
-		throw new Error('Not implemented');
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Most callers pass utf8 (string) but base64/buffer is also valid; widening to string|Buffer breaks many call sites that use string-only methods
+	public async readFile(_path: string, _encoding = 'utf8'): Promise<any> {
+		throw new Error('Not implemented: readFile');
+	}
+
+	public async appendFile(_path: string, _content: string, _encoding = 'base64'): Promise<void> {
+		throw new Error('Not implemented: appendFile');
 	}
 
 	public async copy(_source: string, _dest: string) {
-		throw new Error('Not implemented');
+		throw new Error('Not implemented: copy');
 	}
 
+	public async chmod(_source: string, _mode: string | number) {
+		throw new Error('Not implemented: chmod');
+	}
+
+	// Must also create parent directories
 	public async mkdir(_path: string) {
-		throw new Error('Not implemented');
+		throw new Error('Not implemented: mkdir');
 	}
 
 	public async unlink(_path: string) {
-		throw new Error('Not implemented');
+		throw new Error('Not implemented: unlink');
 	}
 
 	public async move(_source: string, _dest: string) {
-		throw new Error('Not implemented');
+		throw new Error('Not implemented: move');
 	}
 
-	public async readFileChunk(_handle: any, _length: number, _encoding: string = 'base64'): Promise<string> {
-		throw new Error('Not implemented');
+	public async rename(source: string, dest: string) {
+		return this.move(source, dest);
 	}
 
-	public async open(_path: string, _mode: any): Promise<any> {
-		throw new Error('Not implemented');
+	public async readFileChunk(_handle: FileHandle, _length: number, _encoding = 'base64'): Promise<string> {
+		throw new Error('Not implemented: readFileChunk');
 	}
 
-	public async close(_handle: any): Promise<any> {
-		throw new Error('Not implemented');
+	public async readFileChunkAsBuffer(handle: FileHandle, length: number): Promise<Buffer> {
+		const chunk = await this.readFileChunk(handle, length, 'base64');
+		if (chunk) {
+			return Buffer.from(chunk, 'base64');
+		} else {
+			return null;
+		}
+	}
+
+	public async open(_path: string, _mode: string | number): Promise<FileHandle> {
+		throw new Error('Not implemented: open');
+	}
+
+	public async close(_handle: FileHandle): Promise<void> {
+		throw new Error('Not implemented: close');
+	}
+
+	// Like .readFile, but returns a File object.
+	public async fileAtPath(_path: string): Promise<File> {
+		throw new Error('Not implemented: fileAtPath');
 	}
 
 	public async readDirStats(_path: string, _options: ReadDirStatsOptions = null): Promise<Stat[]> {
-		throw new Error('Not implemented');
+		throw new Error('Not implemented: readDirStats');
 	}
 
 	public async exists(_path: string): Promise<boolean> {
-		throw new Error('Not implemented');
+		throw new Error('Not implemented: exists');
 	}
 
-	public async remove(_path: string): Promise<void> {
-		throw new Error('Not implemented');
+	public async remove(_path: string, _options: RemoveOptions = null): Promise<void> {
+		throw new Error('Not implemented: remove');
+	}
+
+	public async setTimestamp(_path: string, _timestampDate: Date): Promise<void> {
+		throw new Error('Not implemented: setTimestamp');
 	}
 
 	public async isDirectory(path: string) {
@@ -70,8 +129,50 @@ export default class FsDriverBase {
 		return !stat ? false : stat.isDirectory();
 	}
 
-	public async writeFile(_path: string, _content: string, _encoding: string = 'base64'): Promise<void> {
+	public async writeFile(_path: string, _content: string, _encoding = 'base64'): Promise<void> {
 		throw new Error('Not implemented');
+	}
+
+	public async md5File(_path: string): Promise<string> {
+		throw new Error('Not implemented: md5File');
+	}
+
+	public resolve(..._paths: string[]): string {
+		throw new Error('Not implemented: resolve');
+	}
+
+	// Resolves the provided relative path to an absolute path within baseDir. The function
+	// also checks that the absolute path is within baseDir, to avoid security issues.
+	// It is expected that baseDir is a safe path (not user-provided).
+	public resolveRelativePathWithinDir(baseDir: string, relativePath: string) {
+		const resolvedPath = resolvePathWithinDir(baseDir, relativePath);
+		if (!resolvedPath) throw new Error(`Resolved path for relative path "${relativePath}" is not within base directory "${baseDir}" (Was resolved to ${resolvedPath})`);
+		return resolvedPath;
+	}
+
+	public getExternalDirectoryPath(): Promise<string | undefined> {
+		throw new Error('Not implemented: getExternalDirectoryPath');
+	}
+
+	public getCacheDirectoryPath(): string {
+		throw new Error('Not implemented: getCacheDirectoryPath');
+	}
+
+	public getAppDirectoryPath(): string {
+		throw new Error('Not implemented: getCacheDirectoryPath');
+	}
+
+	public isUsingAndroidSAF() {
+		return false;
+	}
+
+	public async appendBinaryReadableToFile(path: string, readable: { read(): number[]|null }) {
+		let data: number[]|null = null;
+		while ((data = readable.read()) !== null) {
+			const buff = Buffer.from(data);
+			const base64Data = buff.toString('base64');
+			await this.appendFile(path, base64Data, 'base64');
+		}
 	}
 
 	protected async readDirStatsHandleRecursion_(basePath: string, stat: Stat, output: Stat[], options: ReadDirStatsOptions): Promise<Stat[]> {
@@ -88,19 +189,30 @@ export default class FsDriverBase {
 		return output;
 	}
 
-	public async findUniqueFilename(name: string, reservedNames: string[] = null, markdownSafe: boolean = false): Promise<string> {
+	public async findUniqueFilename(name: string, reservedNames: string[] = null, markdownSafe = false): Promise<string> {
 		if (reservedNames === null) {
 			reservedNames = [];
 		}
 		let counter = 1;
 
-		const nameNoExt = filename(name, true);
-		let extension = fileExtension(name);
+		// On Windows, ./FiLe.md and ./file.md are equivalent file paths.
+		// As such, to avoid overwriting reserved names, comparisons need to be
+		// case-insensitive.
+		reservedNames = reservedNames.map(name => name.toLowerCase());
+		const isReserved = (testName: string) => {
+			return reservedNames.includes(testName.toLowerCase());
+		};
+
+		name = rtrimSlashes(name);
+		const baseName = basename(name);
+		const pathPrefix = name.substring(0, name.length - baseName.length);
+		const nameNoExt = pathPrefix + filename(baseName);
+		let extension = fileExtension(baseName);
 		if (extension) extension = `.${extension}`;
 		let nameToTry = nameNoExt + extension;
 		while (true) {
 			// Check if the filename does not exist in the filesystem and is not reserved
-			const exists = await this.exists(nameToTry) || reservedNames.includes(nameToTry);
+			const exists = await this.exists(nameToTry) || isReserved(nameToTry);
 			if (!exists) return nameToTry;
 			if (!markdownSafe) {
 				nameToTry = `${nameNoExt} (${counter})${extension}`;
@@ -128,7 +240,7 @@ export default class FsDriverBase {
 		}
 	}
 
-	public async waitTillExists(path: string, timeout: number = 10000) {
+	public async waitTillExists(path: string, timeout = 10000) {
 		const startTime = Date.now();
 
 		while (true) {
@@ -154,12 +266,15 @@ export default class FsDriverBase {
 		};
 	}
 
-	public async tarExtract(_options: any) {
-		throw new Error('Not implemented');
+	public async tarExtract(_options: TarOptions) {
+		throw new Error('Not implemented: tarExtract');
 	}
 
-	public async tarCreate(_options: any, _filePaths: string[]) {
-		throw new Error('Not implemented');
+	public async tarCreate(_options: TarOptions, _filePaths: string[]) {
+		throw new Error('Not implemented: tarCreate');
 	}
 
+	public async zipExtract(_options: ArchiveExtractOptions): Promise<ZipEntry[]> {
+		throw new Error('Not implemented: zipExtract');
+	}
 }

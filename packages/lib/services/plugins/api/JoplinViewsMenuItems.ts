@@ -1,20 +1,25 @@
+/* eslint-disable multiline-comment-style */
+
 import KeymapService from '../../KeymapService';
 import { CreateMenuItemOptions, MenuItemLocation } from './types';
 import MenuItemController from '../MenuItemController';
 import Plugin from '../Plugin';
 import createViewHandle from '../utils/createViewHandle';
+import { PluginStore } from '../ViewController';
 
 /**
  * Allows creating and managing menu items.
  *
  * [View the demo plugin](https://github.com/laurent22/joplin/tree/dev/packages/app-cli/tests/support/plugins/register_command)
+ *
+ * <span class="platform-desktop">desktop</span>
  */
 export default class JoplinViewsMenuItems {
 
-	private store: any;
+	private store: PluginStore;
 	private plugin: Plugin;
 
-	public constructor(plugin: Plugin, store: any) {
+	public constructor(plugin: Plugin, store: PluginStore) {
 		this.store = store;
 		this.plugin = plugin;
 	}
@@ -25,9 +30,9 @@ export default class JoplinViewsMenuItems {
 	public async create(id: string, commandName: string, location: MenuItemLocation = MenuItemLocation.Tools, options: CreateMenuItemOptions = null) {
 		if (typeof location !== 'string') {
 			this.plugin.deprecationNotice('1.5', 'Creating a view without an ID is deprecated. To fix it, change your call to `joplin.views.menuItem.create("my-unique-id", ...)`', true);
-			options = location as any;
-			location = commandName as any || MenuItemLocation.Tools;
-			commandName = id as any;
+			options = location as unknown as CreateMenuItemOptions;
+			location = (commandName as unknown as MenuItemLocation) || MenuItemLocation.Tools;
+			commandName = id;
 			id = `${this.plugin.viewCount}`;
 		}
 

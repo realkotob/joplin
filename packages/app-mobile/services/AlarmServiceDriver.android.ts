@@ -1,13 +1,18 @@
-import Logger from '@joplin/lib/Logger';
+import Logger from '@joplin/utils/Logger';
 import { Notification } from '@joplin/lib/models/Alarm';
 
-const ReactNativeAN = require('joplin-rn-alarm-notification').default;
+const ReactNativeAN = require('@joplin/react-native-alarm-notification').default;
+
+interface ScheduledAlarm {
+	id: string;
+	data?: { joplinNotificationId?: number };
+}
 
 export default class AlarmServiceDriver {
 
 	private logger_: Logger;
 
-	constructor(logger: Logger) {
+	public constructor(logger: Logger) {
 		this.logger_ = logger;
 	}
 
@@ -29,7 +34,7 @@ export default class AlarmServiceDriver {
 	}
 
 	// Returns -1 if could not be found
-	private alarmJoplinAlarmId(alarm: any): number {
+	private alarmJoplinAlarmId(alarm: ScheduledAlarm): number {
 		if (!alarm.data || !alarm.data.joplinNotificationId) {
 			return -1;
 		} else {
@@ -38,7 +43,7 @@ export default class AlarmServiceDriver {
 	}
 
 	private async alarmByJoplinNotificationId(joplinNotificationId: number) {
-		const alarms: any[] = await ReactNativeAN.getScheduledAlarms();
+		const alarms: ScheduledAlarm[] = await ReactNativeAN.getScheduledAlarms();
 		for (const alarm of alarms) {
 			const id = this.alarmJoplinAlarmId(alarm);
 			if (id === joplinNotificationId) return alarm;

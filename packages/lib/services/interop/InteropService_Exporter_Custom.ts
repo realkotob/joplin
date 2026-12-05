@@ -1,18 +1,26 @@
 import { ExportContext } from '../plugins/api/types';
+import { BaseItemEntity, ResourceEntity } from '../database/types';
 import InteropService_Exporter_Base from './InteropService_Exporter_Base';
-import { ExportOptions, Module } from './types';
+import { ExportOptions } from './types';
+
+interface CustomImporter {
+	onInit(context: ExportContext): Promise<void>;
+	onProcessItem(context: ExportContext, itemType: number, item: BaseItemEntity): Promise<void>;
+	onProcessResource(context: ExportContext, resource: ResourceEntity, filePath: string): Promise<void>;
+	onClose(context: ExportContext): Promise<void>;
+}
 
 export default class InteropService_Exporter_Custom extends InteropService_Exporter_Base {
 
 	private customContext_: ExportContext;
-	private module_: Module = null;
+	private module_: CustomImporter = null;
 
-	constructor(module: Module) {
+	public constructor(module: CustomImporter) {
 		super();
 		this.module_ = module;
 	}
 
-	async init(destPath: string, options: ExportOptions) {
+	public async init(destPath: string, options: ExportOptions) {
 		this.customContext_ = {
 			destPath: destPath,
 			options: options,
@@ -21,15 +29,15 @@ export default class InteropService_Exporter_Custom extends InteropService_Expor
 		return this.module_.onInit(this.customContext_);
 	}
 
-	async processItem(itemType: number, item: any) {
+	public async processItem(itemType: number, item: BaseItemEntity) {
 		return this.module_.onProcessItem(this.customContext_, itemType, item);
 	}
 
-	async processResource(resource: any, filePath: string) {
+	public async processResource(resource: ResourceEntity, filePath: string) {
 		return this.module_.onProcessResource(this.customContext_, resource, filePath);
 	}
 
-	async close() {
+	public async close() {
 		return this.module_.onClose(this.customContext_);
 	}
 }

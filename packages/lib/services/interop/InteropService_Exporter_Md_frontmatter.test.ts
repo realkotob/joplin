@@ -4,8 +4,9 @@ import Folder from '../../models/Folder';
 import Note from '../../models/Note';
 import Tag from '../../models/Tag';
 import time from '../../time';
-import { fieldOrder } from './InteropService_Exporter_Md_frontmatter';
 import * as fs from 'fs-extra';
+import { ExportModuleOutputFormat } from './types';
+import { fieldOrder } from '../../utils/frontMatter';
 
 async function recreateExportDir() {
 	const dir = exportDir();
@@ -13,23 +14,22 @@ async function recreateExportDir() {
 	await fs.mkdirp(dir);
 }
 
-describe('interop/InteropService_Exporter_Md_frontmatter', function() {
+describe('interop/InteropService_Exporter_Md_frontmatter', () => {
 	async function exportAndLoad(path: string): Promise<string> {
 		const service = InteropService.instance();
 
 		await service.export({
 			path: exportDir(),
-			format: 'md_frontmatter',
+			format: ExportModuleOutputFormat.MarkdownFrontMatter,
 		});
 
 		return await fs.readFile(path, 'utf8');
 	}
 
-	beforeEach(async (done) => {
+	beforeEach(async () => {
 		await setupDatabaseAndSynchronizer(1);
 		await switchClient(1);
 		await recreateExportDir();
-		done();
 	});
 
 	test('should export MD file with YAML header', (async () => {
@@ -50,6 +50,24 @@ describe('interop/InteropService_Exporter_Md_frontmatter', function() {
 		expect(content).not.toContain('source');
 		expect(content).not.toContain('due');
 	}));
+
+	test('should warn when a note title is truncated in the exported filename', async () => {
+		const longTitle = 'a'.repeat(51);
+		const longFolderTitle = 'b'.repeat(51);
+		const folder = await Folder.save({ title: longFolderTitle });
+		const note = await Note.save({ title: longTitle, parent_id: folder.id });
+
+		const result = await InteropService.instance().export({
+			path: exportDir(),
+			format: ExportModuleOutputFormat.MarkdownFrontMatter,
+		});
+
+		expect(result.warnings).toEqual([
+			`The notebook title "${longFolderTitle}" was truncated to "${'b'.repeat(50)}" in the exported folder name. Notebook ID: ${folder.id}`,
+			`The note title "${longTitle}" was truncated to "${'a'.repeat(50)}.md" in the exported file name. Note ID: ${note.id}`,
+		]);
+		expect(await fs.pathExists(`${exportDir()}/${'b'.repeat(50)}/${'a'.repeat(50)}.md`)).toBe(true);
+	});
 
 	test('should export without additional quotes', (async () => {
 		const folder1 = await Folder.save({ title: 'folder1' });
@@ -131,5 +149,73 @@ describe('interop/InteropService_Exporter_Md_frontmatter', function() {
 		expect(content).not.toContain('latitude');
 		expect(content).not.toContain('longitude');
 		expect(content).not.toContain('altitude');
+	}));
+
+	test('should export note without tag keyword if the tag has been deleted', (async () => {
+		const folder1 = await Folder.save({ title: 'folder1' });
+		const note = await Note.save({ title: 'NoTag', body: '**ma note**', parent_id: folder1.id });
+		const tag = await Tag.save({ title: 'tag' });
+		await Tag.setNoteTagsByIds(note.id, [tag.id]);
+
+		await Tag.delete(tag.id);
+		const content = await exportAndLoad(`${exportDir()}/folder1/NoTag.md`);
+		expect(content).not.toContain('tag');
+	}));
+
+	test('should export a valid file when the title starts with a dash', (async () => {
+		const folder1 = await Folder.save({ title: 'folder1' });
+		await Note.save({ title: '- title with dash', body: '**ma note**', parent_id: folder1.id });
+
+		const content = await exportAndLoad(`${exportDir()}/folder1/- title with dash.md`);
+		expect(content).toContain('title: \'- title with dash\'');
+	}));
+
+	test('should export _folder.yml with emoji icon', (async () => {
+		const icon = JSON.stringify({ type: 1, emoji: 'notebook', name: '', dataUrl: '' });
+		const folder1 = await Folder.save({ title: 'folder1', icon });
+		await Note.save({ title: 'IconNote', body: '**my note**', parent_id: folder1.id });
+
+		await exportAndLoad(`${exportDir()}/folder1/IconNote.md`);
+
+		const metadataPath = `${exportDir()}/folder1/_folder.yml`;
+		expect(await fs.pathExists(metadataPath)).toBe(true);
+
+		const metadataContent = await fs.readFile(metadataPath, 'utf8');
+		expect(metadataContent).toContain('type: emoji');
+		expect(metadataContent).toContain('emoji: notebook');
+	}));
+
+	test('should export _folder.yml with FontAwesome icon', (async () => {
+		const icon = JSON.stringify({ type: 3, emoji: '', name: 'fas fa-music', dataUrl: '' });
+		const folder1 = await Folder.save({ title: 'folder1', icon });
+		await Note.save({ title: 'FANote', body: '**my note**', parent_id: folder1.id });
+
+		await exportAndLoad(`${exportDir()}/folder1/FANote.md`);
+
+		const metadataPath = `${exportDir()}/folder1/_folder.yml`;
+		expect(await fs.pathExists(metadataPath)).toBe(true);
+
+		const metadataContent = await fs.readFile(metadataPath, 'utf8');
+		expect(metadataContent).toContain('type: fontawesome');
+		expect(metadataContent).toContain('name: fas fa-music');
+	}));
+
+	test('should not export _folder.yml when folder has no icon', (async () => {
+		const folder1 = await Folder.save({ title: 'folder1' });
+		await Note.save({ title: 'NoIcon', body: '**my note**', parent_id: folder1.id });
+
+		await exportAndLoad(`${exportDir()}/folder1/NoIcon.md`);
+
+		const metadataPath = `${exportDir()}/folder1/_folder.yml`;
+		expect(await fs.pathExists(metadataPath)).toBe(false);
+	}));
+
+	test('should not include folder_icon in note frontmatter', (async () => {
+		const icon = JSON.stringify({ type: 1, emoji: 'notebook', name: '', dataUrl: '' });
+		const folder1 = await Folder.save({ title: 'folder1', icon });
+		await Note.save({ title: 'TestNote', body: '**my note**', parent_id: folder1.id });
+
+		const content = await exportAndLoad(`${exportDir()}/folder1/TestNote.md`);
+		expect(content).not.toContain('folder_icon');
 	}));
 });

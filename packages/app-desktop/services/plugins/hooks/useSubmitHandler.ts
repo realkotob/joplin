@@ -1,36 +1,15 @@
-import { useEffect } from 'react';
+import { RefObject } from 'react';
+import useMessageHandler from './useMessageHandler';
 
-export default function(frameWindow: any, onSubmit: Function, onDismiss: Function, loadedHtmlHash: string) {
-	useEffect(() => {
-		if (!frameWindow) return () => {};
+type OnEvent = ()=> void;
 
-		function onFormSubmit(event: any) {
-			event.preventDefault();
-			if (onSubmit) onSubmit();
+export default function(viewRef: RefObject<HTMLIFrameElement>, onSubmit: OnEvent, onDismiss: OnEvent) {
+	useMessageHandler(viewRef, event => {
+		const message = event.data?.message;
+		if (message === 'form-submit' && onSubmit) {
+			onSubmit();
+		} else if (message === 'dismiss' && onDismiss) {
+			onDismiss();
 		}
-
-		function onKeyDown(event: any) {
-			if (event.key === 'Escape') {
-				if (onDismiss) onDismiss();
-			}
-
-			if (event.key === 'Enter') {
-				//
-				// Disable enter key from submitting when a text area is in focus!
-				// https://github.com/laurent22/joplin/issues/4766
-				//
-				if (frameWindow.document.activeElement.tagName != 'TEXTAREA') {
-					if (onSubmit) onSubmit();
-				}
-			}
-		}
-
-		frameWindow.document.addEventListener('submit', onFormSubmit);
-		frameWindow.document.addEventListener('keydown', onKeyDown);
-
-		return () => {
-			if (frameWindow) frameWindow.document.removeEventListener('submit', onFormSubmit);
-			if (frameWindow) frameWindow.document.removeEventListener('keydown', onKeyDown);
-		};
-	}, [frameWindow, loadedHtmlHash, onSubmit, onDismiss]);
+	});
 }

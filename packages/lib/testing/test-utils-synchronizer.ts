@@ -3,6 +3,7 @@ import { fileApi } from '../testing/../testing/test-utils';
 import Folder from '../models/Folder';
 import Note from '../models/Note';
 import BaseItem from '../models/BaseItem';
+import { FolderEntity, NoteEntity } from '../services/database/types';
 
 export async function allNotesFolders() {
 	const folders = await Folder.all();
@@ -25,7 +26,7 @@ async function remoteItemsByTypes(types: number[]) {
 	return output;
 }
 
-export async function remoteNotesAndFolders() {
+export async function remoteNotesAndFolders(): Promise<(NoteEntity | FolderEntity)[]> {
 	return remoteItemsByTypes([BaseModel.TYPE_NOTE, BaseModel.TYPE_FOLDER]);
 }
 
@@ -37,7 +38,8 @@ export async function remoteResources() {
 	return remoteItemsByTypes([BaseModel.TYPE_RESOURCE]);
 }
 
-export async function localNotesFoldersSameAsRemote(locals: any[], expect: Function) {
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Test helper accepts a mix of NoteEntity/FolderEntity and serialised forms; jest expect is captured here for cross-test reuse
+export async function localNotesFoldersSameAsRemote(locals: any[], expect: (actual: unknown)=> { toBe: (expected: unknown)=> void }) {
 	let error = null;
 	try {
 		const nf = await remoteNotesAndFolders();
@@ -53,7 +55,7 @@ export async function localNotesFoldersSameAsRemote(locals: any[], expect: Funct
 
 			let remoteContent = await fileApi().get(path);
 
-			remoteContent = dbItem.type_ == BaseModel.TYPE_NOTE ? await Note.unserialize(remoteContent) : await Folder.unserialize(remoteContent);
+			remoteContent = dbItem.type_ === BaseModel.TYPE_NOTE ? await Note.unserialize(remoteContent) : await Folder.unserialize(remoteContent);
 			expect(remoteContent.title).toBe(dbItem.title);
 		}
 	} catch (e) {

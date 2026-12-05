@@ -11,7 +11,6 @@ const theme: Theme = {
 	colorError: '#dc322f',
 	colorWarn: '#cb4b16',
 	colorFaded: '#657b83', // For less important text;
-	colorBright: '#eee8d5', // For important text;
 	dividerColor: '#586e75',
 	selectedColor: '#073642',
 	urlColor: '#268bd2',
@@ -26,6 +25,7 @@ const theme: Theme = {
 	color3: '#93a1a1',
 
 	backgroundColor4: '#073642',
+	backgroundColor4Dimmed: '#073642',
 	color4: '#93a1a1',
 
 	raisedBackgroundColor: '#073642',

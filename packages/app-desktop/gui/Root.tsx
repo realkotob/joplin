@@ -1,43 +1,49 @@
+import * as React from 'react';
+import { Dispatch } from 'redux';
 import app from '../app';
 import { AppState, AppStateDialog } from '../app.reducer';
-import MainScreen from './MainScreen/MainScreen';
+import MainScreen from './MainScreen';
 import ConfigScreen from './ConfigScreen/ConfigScreen';
 import StatusScreen from './StatusScreen/StatusScreen';
 import OneDriveLoginScreen from './OneDriveLoginScreen';
 import DropboxLoginScreen from './DropboxLoginScreen';
 import ErrorBoundary from './ErrorBoundary';
 import { themeStyle } from '@joplin/lib/theme';
-import { Size } from './ResizableLayout/utils/types';
 import MenuBar from './MenuBar';
 import { _ } from '@joplin/lib/locale';
-const React = require('react');
-const { render } = require('react-dom');
-const { connect, Provider } = require('react-redux');
+import { createRoot } from 'react-dom/client';
+import { connect, Provider } from 'react-redux';
 import Setting from '@joplin/lib/models/Setting';
-import shim from '@joplin/lib/shim';
 import ClipperServer from '@joplin/lib/ClipperServer';
 import DialogTitle from './DialogTitle';
 import DialogButtonRow, { ButtonSpec, ClickEvent, ClickEventHandler } from './DialogButtonRow';
-import Dialog from './Dialog';
-import SyncWizardDialog from './SyncWizard/Dialog';
-import MasterPasswordDialog from './MasterPasswordDialog/Dialog';
-import EditFolderDialog from './EditFolderDialog/Dialog';
+import Dialog from '@joplin/lib/components/Dialog';
 import StyleSheetContainer from './StyleSheets/StyleSheetContainer';
-const { ImportScreen } = require('./ImportScreen.min.js');
-const { ResourceScreen } = require('./ResourceScreen.js');
-const { Navigator } = require('./Navigator.min.js');
-const WelcomeUtils = require('@joplin/lib/WelcomeUtils');
-const { ThemeProvider, StyleSheetManager, createGlobalStyle } = require('styled-components');
-const bridge = require('@electron/remote').require('./bridge').default;
+import ImportScreen from './ImportScreen';
+import ResourceScreen from './ResourceScreen';
+import ProfileEditor from './ProfileEditor';
+import Navigator from './Navigator';
+import WelcomeUtils from '@joplin/lib/WelcomeUtils';
+import JoplinCloudLoginScreen from './JoplinCloudLoginScreen';
+import InteropService from '@joplin/lib/services/interop/InteropService';
+import WindowCommandsAndDialogs from './WindowCommandsAndDialogs/WindowCommandsAndDialogs';
+import { defaultWindowId, stateUtils, WindowState } from '@joplin/lib/reducer';
+import EditorWindow from './NoteEditor/EditorWindow';
+import SsoLoginScreen from './SsoLoginScreen/SsoLoginScreen';
+import SamlShared from '@joplin/lib/components/shared/SamlShared';
+import PopupNotificationProvider from './PopupNotification/PopupNotificationProvider';
+import { ThemeProvider, StyleSheetManager, createGlobalStyle } from 'styled-components';
+import QuitSyncDialog from './QuitSyncDialog';
 
 interface Props {
 	themeId: number;
 	appState: string;
-	dispatch: Function;
-	size: Size;
+	profileConfigCurrentProfileId: string;
+	dispatch: Dispatch;
 	zoomFactor: number;
 	needApiAuth: boolean;
 	dialogs: AppStateDialog[];
+	secondaryWindowStates: WindowState[];
 }
 
 interface ModalDialogProps {
@@ -47,81 +53,34 @@ interface ModalDialogProps {
 	onClick: ClickEventHandler;
 }
 
-interface RegisteredDialogProps {
-	themeId: number;
-	key: string;
-	dispatch: Function;
-}
-
-interface RegisteredDialog {
-	render: (props: RegisteredDialogProps, customProps: any)=> any;
-}
-
-const registeredDialogs: Record<string, RegisteredDialog> = {
-	syncWizard: {
-		render: (props: RegisteredDialogProps, customProps: any) => {
-			return <SyncWizardDialog key={props.key} dispatch={props.dispatch} themeId={props.themeId} {...customProps}/>;
-		},
-	},
-
-	masterPassword: {
-		render: (props: RegisteredDialogProps, customProps: any) => {
-			return <MasterPasswordDialog key={props.key} dispatch={props.dispatch} themeId={props.themeId} {...customProps}/>;
-		},
-	},
-
-	editFolder: {
-		render: (props: RegisteredDialogProps, customProps: any) => {
-			return <EditFolderDialog key={props.key} dispatch={props.dispatch} themeId={props.themeId} {...customProps}/>;
-		},
-	},
-};
 
 const GlobalStyle = createGlobalStyle`
 	* {
 		box-sizing: border-box;
 	}
-
-	div, span, a {
-		/*color: ${(props: any) => props.theme.color};*/
-		/*font-size: ${(props: any) => props.theme.fontSize}px;*/
-		font-family: ${(props: any) => props.theme.fontFamily};
-	}
 `;
 
-let wcsTimeoutId_: any = null;
+const navigatorStyle = { width: '100vw', height: '100vh' };
 
 async function initialize() {
-	bridge().window().on('resize', function() {
-		if (wcsTimeoutId_) shim.clearTimeout(wcsTimeoutId_);
-
-		wcsTimeoutId_ = shim.setTimeout(() => {
-			store.dispatch({
-				type: 'WINDOW_CONTENT_SIZE_SET',
-				size: bridge().windowContentSize(),
-			});
-			wcsTimeoutId_ = null;
-		}, 10);
-	});
-
-	// Need to dispatch this to make sure the components are
-	// displayed at the right size. The windowContentSize is
-	// also set in the store default state, but at that point
-	// the window might not be at its final size.
 	store.dispatch({
-		type: 'WINDOW_CONTENT_SIZE_SET',
-		size: bridge().windowContentSize(),
+		type: 'EDITOR_CODE_VIEW_CHANGE',
+		value: Setting.value('editor.codeView'),
 	});
 
 	store.dispatch({
 		type: 'NOTE_VISIBLE_PANES_SET',
 		panes: Setting.value('noteVisiblePanes'),
 	});
+
+	InteropService.instance().domParser = new DOMParser();
+	InteropService.instance().xmlSerializer = new XMLSerializer();
 }
 
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Old class component with implicit state shape; tightening requires structural change to the screen
 class RootComponent extends React.Component<Props, any> {
 	public async componentDidMount() {
-		if (this.props.appState == 'starting') {
+		if (this.props.appState === 'starting') {
 			this.props.dispatch({
 				type: 'APP_STATE_SET',
 				state: 'initializing',
@@ -135,7 +94,7 @@ class RootComponent extends React.Component<Props, any> {
 			});
 		}
 
-		await WelcomeUtils.install(this.props.dispatch);
+		await WelcomeUtils.install(Setting.value('locale'), this.props.dispatch);
 	}
 
 	private renderModalMessage(props: ModalDialogProps) {
@@ -157,7 +116,7 @@ class RootComponent extends React.Component<Props, any> {
 			);
 		};
 
-		return <Dialog renderContent={renderContent}/>;
+		return <Dialog>{renderContent()}</Dialog>;
 	}
 
 	private modalDialogProps(): ModalDialogProps {
@@ -186,51 +145,45 @@ class RootComponent extends React.Component<Props, any> {
 		};
 	}
 
-	private renderDialogs() {
-		const props: Props = this.props;
-
-		if (!props.dialogs.length) return null;
-
-		const output: any[] = [];
-		for (const dialog of props.dialogs) {
-			const md = registeredDialogs[dialog.name];
-			if (!md) throw new Error(`Unknown dialog: ${dialog.name}`);
-			output.push(md.render({
-				key: dialog.name,
-				themeId: props.themeId,
-				dispatch: props.dispatch,
-			}, dialog.props));
-		}
-		return output;
+	private renderSecondaryWindows() {
+		return this.props.secondaryWindowStates.map((windowState: WindowState) => {
+			return <EditorWindow
+				key={`new-window-note-${windowState.windowId}`}
+				windowId={windowState.windowId}
+				newWindow={true}
+			/>;
+		});
 	}
 
 	public render() {
-		const navigatorStyle = {
-			width: this.props.size.width / this.props.zoomFactor,
-			height: this.props.size.height / this.props.zoomFactor,
-		};
-
 		const theme = themeStyle(this.props.themeId);
 
 		const screens = {
 			Main: { screen: MainScreen },
 			OneDriveLogin: { screen: OneDriveLoginScreen, title: () => _('OneDrive Login') },
 			DropboxLogin: { screen: DropboxLoginScreen, title: () => _('Dropbox Login') },
+			JoplinCloudLogin: { screen: JoplinCloudLoginScreen, title: () => _('Joplin Cloud Login') },
+			JoplinServerSamlLogin: { screen: SsoLoginScreen(new SamlShared()), title: () => _('Joplin Server Login') },
 			Import: { screen: ImportScreen, title: () => _('Import') },
 			Config: { screen: ConfigScreen, title: () => _('Options') },
 			Resources: { screen: ResourceScreen, title: () => _('Note attachments') },
+			ProfileEditor: { screen: ProfileEditor, title: () => _('Manage profiles') },
 			Status: { screen: StatusScreen, title: () => _('Synchronisation Status') },
 		};
 
 		return (
 			<StyleSheetManager disableVendorPrefixes>
 				<ThemeProvider theme={theme}>
-					<StyleSheetContainer themeId={this.props.themeId}></StyleSheetContainer>
-					<MenuBar/>
-					<GlobalStyle/>
-					<Navigator style={navigatorStyle} screens={screens} />
-					{this.renderModalMessage(this.modalDialogProps())}
-					{this.renderDialogs()}
+					<PopupNotificationProvider>
+						<StyleSheetContainer/>
+						<MenuBar/>
+						<GlobalStyle/>
+						<WindowCommandsAndDialogs windowId={defaultWindowId} />
+						<QuitSyncDialog themeId={this.props.themeId} />
+						<Navigator style={navigatorStyle} screens={screens} className={`profile-${this.props.profileConfigCurrentProfileId}`} />
+						{this.renderSecondaryWindows()}
+						{this.renderModalMessage(this.modalDialogProps())}
+					</PopupNotificationProvider>
 				</ThemeProvider>
 			</StyleSheetManager>
 		);
@@ -239,12 +192,13 @@ class RootComponent extends React.Component<Props, any> {
 
 const mapStateToProps = (state: AppState) => {
 	return {
-		size: state.windowContentSize,
 		zoomFactor: state.settings.windowContentZoomFactor / 100,
 		appState: state.appState,
 		themeId: state.settings.theme,
 		needApiAuth: state.needApiAuth,
 		dialogs: state.dialogs,
+		profileConfigCurrentProfileId: state.profileConfig.currentProfileId,
+		secondaryWindowStates: stateUtils.secondaryWindowStates(state),
 	};
 };
 
@@ -252,11 +206,11 @@ const Root = connect(mapStateToProps)(RootComponent);
 
 const store = app().store();
 
-render(
+const root = createRoot(document.getElementById('react-root'));
+root.render(
 	<Provider store={store}>
 		<ErrorBoundary>
 			<Root />
 		</ErrorBoundary>
 	</Provider>,
-	document.getElementById('react-root')
 );

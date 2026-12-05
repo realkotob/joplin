@@ -10,7 +10,11 @@ export async function ip() {
 	return ip.ip;
 }
 
-export async function findAvailablePort(tcpPortUsed: any, possiblePorts: number[], extraRandomPortsToTry = 20) {
+interface TcpPortUsed {
+	check(port: number): Promise<boolean>;
+}
+
+export async function findAvailablePort(tcpPortUsed: TcpPortUsed, possiblePorts: number[], extraRandomPortsToTry = 20) {
 	for (let i = 0; i < extraRandomPortsToTry; i++) {
 		possiblePorts.push(Math.floor(8000 + Math.random() * 2000));
 	}
@@ -26,7 +30,7 @@ export async function findAvailablePort(tcpPortUsed: any, possiblePorts: number[
 	return port;
 }
 
-export async function mimeTypeFromHeaders(headers: Record<string, any>) {
+export function mimeTypeFromHeaders(headers: Record<string, string>) {
 	if (!headers || !headers['content-type']) return null;
 
 	const splitted = headers['content-type'].split(';');

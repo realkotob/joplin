@@ -1,13 +1,16 @@
 import config, { baseUrl } from '../config';
 import { Item, ItemAddressingType, User, Uuid } from '../services/database/types';
-import { ErrorBadRequest, ErrorForbidden, ErrorNotFound } from './errors';
+import { ErrorBadRequest, ErrorCode, ErrorForbidden, ErrorNotFound } from './errors';
 import Router from './Router';
 import { AppContext, HttpMethod, RouteType } from './types';
 import { URL } from 'url';
 import { csrfCheck } from './csrf';
 import { contextSessionId } from './requestUtils';
+import { stripOffQueryParameters } from './urlUtils';
+import { hasOwnProperty } from '@joplin/utils/object';
 
-const { ltrimSlashes, rtrimSlashes } = require('@joplin/lib/path-utils');
+import { ltrimSlashes, rtrimSlashes } from '@joplin/lib/path-utils';
+import safeUserContentResponse from './safeUserContentResponse';
 
 function dirname(path: string): string {
 	if (!path) throw new Error('Path is empty');
@@ -27,6 +30,7 @@ export enum RouteResponseFormat {
 	Json = 'json',
 }
 
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Concrete handlers (e.g. `login`, `mfa`, `users`) narrow `args` to per-route field types; using `unknown[]` would break that narrowing via function-parameter contravariance
 export type RouteHandler = (path: SubPath, ctx: AppContext, ...args: any[])=> Promise<any>;
 
 export interface Routers {
@@ -54,9 +58,9 @@ export enum ResponseType {
 
 export class Response {
 	public type: ResponseType;
-	public response: any;
+	public response: unknown;
 
-	public constructor(type: ResponseType, response: any) {
+	public constructor(type: ResponseType, response: unknown) {
 		this.type = type;
 		this.response = response;
 	}
@@ -77,6 +81,11 @@ export function redirect(ctx: AppContext, url: string): Response {
 	ctx.redirect(url);
 	ctx.response.status = 302;
 	return new Response(ResponseType.KoaResponse, ctx.response);
+}
+
+export function internalRedirect(path: SubPath, ctx: AppContext, router: Router, urlSchema: string, ...args: unknown[]) {
+	const endPoint = router.findEndPoint(HttpMethod.GET, urlSchema);
+	return endPoint.handler(path, ctx, ...args);
 }
 
 export function filePathInfo(path: string): PathInfo {
@@ -111,6 +120,12 @@ export function isPathBasedAddressing(fileId: string): boolean {
 	if (!fileId) return false;
 	return fileId.indexOf(':') >= 0;
 }
+
+export const urlMatchesSchema = (url: string, schema: string): boolean => {
+	url = stripOffQueryParameters(url);
+	const regex = new RegExp(`${schema.replace(/:id/, '[a-zA-Z0-9_]+')}$`);
+	return !!url.match(regex);
+};
 
 // Allows parsing the two types of paths supported by the API:
 //
@@ -187,16 +202,26 @@ function disabledAccountCheck(route: MatchedRoute, user: User) {
 	if (!user || user.enabled) return;
 
 	if (route.subPath.schema.startsWith('api/')) throw new ErrorForbidden(`This account is disabled. Please login to ${config().baseUrl} for more information.`);
+
+	// The website also gives access to the content of items, including shared ones
+	if (['items', 'changes'].some(prefix => route.subPath.schema === prefix || route.subPath.schema.startsWith(`${prefix}/`))) {
+		throw new ErrorForbidden('This account is disabled.');
+	}
 }
 
-export async function execRequest(routes: Routers, ctx: AppContext) {
+interface ExecRequestResult {
+	response: unknown;
+	path: SubPath;
+}
+
+export async function execRequest(routes: Routers, ctx: AppContext): Promise<ExecRequestResult> {
 	const match = findMatchingRoute(ctx.path, routes);
 	if (!match) throw new ErrorNotFound();
 
 	const endPoint = match.route.findEndPoint(ctx.request.method as HttpMethod, match.subPath.schema);
-	if (ctx.URL && !isValidOrigin(ctx.URL.origin, baseUrl(endPoint.type), endPoint.type)) throw new ErrorNotFound(`Invalid origin: ${ctx.URL.origin}`, 'invalidOrigin');
+	if (ctx.URL && !isValidOrigin(ctx.URL.origin, baseUrl(endPoint.type), endPoint.type)) throw new ErrorNotFound(`Invalid origin: ${ctx.URL.origin}`, ErrorCode.InvalidOrigin);
 
-	const isPublicRoute = match.route.isPublic(match.subPath.schema);
+	const isPublicRoute = match.route.isPublic(match.subPath.schema, ctx.request.method as HttpMethod);
 
 	// This is a generic catch-all for all private end points - if we
 	// couldn't get a valid session, we exit now. Individual end points
@@ -215,7 +240,10 @@ export async function execRequest(routes: Routers, ctx: AppContext) {
 	await csrfCheck(ctx, isPublicRoute);
 	disabledAccountCheck(match, ctx.joplin.owner);
 
-	return endPoint.handler(match.subPath, ctx);
+	return {
+		response: await endPoint.handler(match.subPath, ctx),
+		path: match.subPath,
+	};
 }
 
 // In a path such as "/api/files/SOME_ID/content" we want to find:
@@ -223,6 +251,10 @@ export async function execRequest(routes: Routers, ctx: AppContext) {
 // - The ID: "SOME_ID"
 // - The link: "content"
 export function findMatchingRoute(path: string, routes: Routers): MatchedRoute {
+	// Enforce that path starts with "/" because if it doesn't, the function
+	// will return strange but valid results.
+	if (path.length && path[0] !== '/') throw new Error(`Expected path to start with "/": ${path}`);
+
 	const splittedPath = path.split('/');
 
 	// Because the path starts with "/", we remove the first element, which is
@@ -239,7 +271,7 @@ export function findMatchingRoute(path: string, routes: Routers): MatchedRoute {
 		// Create the base path, eg. "api/files", to match it to one of the
 		// routes.
 		const basePath = `${namespace ? `${namespace}/` : ''}${splittedPath[0]}/${splittedPath[1]}`;
-		if (routes[basePath]) {
+		if (hasOwnProperty(routes, basePath)) {
 			// Remove the base path from the array so that parseSubPath() can
 			// extract the ID and link from the URL. So the array will contain
 			// at this point: ['SOME_ID', 'content'].
@@ -255,7 +287,7 @@ export function findMatchingRoute(path: string, routes: Routers): MatchedRoute {
 	// Paths such as "/users/:id" or "/apps/joplin/notes/:id" will get here
 	const basePath = splittedPath[0];
 	const basePathNS = (namespace ? `${namespace}/` : '') + basePath;
-	if (routes[basePathNS]) {
+	if (hasOwnProperty(routes, basePathNS)) {
 		splittedPath.splice(0, 1);
 		return {
 			route: routes[basePathNS],
@@ -276,10 +308,22 @@ export function findMatchingRoute(path: string, routes: Routers): MatchedRoute {
 	throw new Error('Unreachable');
 }
 
-export function respondWithItemContent(koaResponse: any, item: Item, content: Buffer): Response {
+interface KoaResponseLike {
+	body: unknown;
+	set(name: string, value: unknown): void;
+}
+
+export function respondWithItemContent(koaResponse: KoaResponseLike, item: Item, content: Buffer): Response {
 	koaResponse.body = item.jop_type > 0 ? content.toString() : content;
-	koaResponse.set('Content-Type', item.mime_type);
 	koaResponse.set('Content-Length', content.byteLength);
+
+	// mime_type is user-controlled, so sanitize to prevent inline script execution.
+	const safe = safeUserContentResponse(item.mime_type, item.name || '');
+	koaResponse.set('Content-Type', safe.mime);
+	koaResponse.set('Content-Disposition', safe.contentDisposition);
+	koaResponse.set('Content-Security-Policy', safe.contentSecurityPolicy);
+	koaResponse.set('X-Content-Type-Options', safe.xContentTypeOptions);
+
 	return new Response(ResponseType.KoaResponse, koaResponse);
 }
 
@@ -288,7 +332,9 @@ export enum UrlType {
 	Login = 'login',
 	Terms = 'terms',
 	Privacy = 'privacy',
-	Tasks = 'tasks',
+	Tasks = 'admin/tasks',
+	UserDeletions = 'admin/user_deletions',
+	Reports = 'admin/reports',
 }
 
 export function makeUrl(urlType: UrlType): string {

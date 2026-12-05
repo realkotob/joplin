@@ -10,17 +10,26 @@ import { MarkupToHtml } from '@joplin/renderer';
 import { NoteEntity, ResourceEntity } from '../database/types.js';
 import InteropService from './InteropService.js';
 import { fileExtension } from '../../path-utils.js';
+import { readdir } from 'fs/promises';
+import { ExportModuleOutputFormat } from './types.js';
 
-describe('interop/InteropService_Exporter_Md', function() {
+describe('interop/InteropService_Exporter_Md', () => {
 
-	beforeEach(async (done) => {
+	beforeEach(async () => {
 		await setupDatabaseAndSynchronizer(1);
 		await switchClient(1);
 
 		await fs.remove(exportDir());
 		await fs.mkdirp(exportDir());
-		done();
 	});
+
+	const createExportItems = () => {
+		const items: { type: number; itemOrId: string | NoteEntity }[] = [];
+		const queue = (itemType: number, itemOrId: string | NoteEntity) => {
+			items.push({ type: itemType, itemOrId });
+		};
+		return { items, queue };
+	};
 
 	it('should create resources directory', (async () => {
 		const service = new InteropService_Exporter_Md();
@@ -33,13 +42,7 @@ describe('interop/InteropService_Exporter_Md', function() {
 		const exporter = new InteropService_Exporter_Md();
 		await exporter.init(exportDir());
 
-		const itemsToExport: any[] = [];
-		const queueExportItem = (itemType: number, itemOrId: any) => {
-			itemsToExport.push({
-				type: itemType,
-				itemOrId: itemOrId,
-			});
-		};
+		const { items: itemsToExport, queue: queueExportItem } = createExportItems();
 
 		const folder1 = await Folder.save({ title: 'folder1' });
 		let note1 = await Note.save({ title: 'note1', parent_id: folder1.id });
@@ -75,13 +78,7 @@ describe('interop/InteropService_Exporter_Md', function() {
 		const exporter = new InteropService_Exporter_Md();
 		await exporter.init(exportDir());
 
-		const itemsToExport: any[] = [];
-		const queueExportItem = (itemType: number, itemOrId: any) => {
-			itemsToExport.push({
-				type: itemType,
-				itemOrId: itemOrId,
-			});
-		};
+		const { items: itemsToExport, queue: queueExportItem } = createExportItems();
 
 		const folder1 = await Folder.save({ title: 'folder1' });
 		let note1 = await Note.save({ title: 'note1', parent_id: folder1.id });
@@ -92,7 +89,7 @@ describe('interop/InteropService_Exporter_Md', function() {
 		queueExportItem(BaseModel.TYPE_NOTE, note1);
 		queueExportItem(BaseModel.TYPE_NOTE, note2);
 		queueExportItem(BaseModel.TYPE_RESOURCE, (await Note.linkedResourceIds(note1.body))[0]);
-		const resource1 = await Resource.load(itemsToExport[3].itemOrId);
+		const resource1 = await Resource.load(itemsToExport[3].itemOrId as string);
 
 		const folder2 = await Folder.save({ title: 'folder2' });
 		let note3 = await Note.save({ title: 'note3', parent_id: folder2.id });
@@ -101,7 +98,7 @@ describe('interop/InteropService_Exporter_Md', function() {
 		queueExportItem(BaseModel.TYPE_FOLDER, folder2.id);
 		queueExportItem(BaseModel.TYPE_NOTE, note3);
 		queueExportItem(BaseModel.TYPE_RESOURCE, (await Note.linkedResourceIds(note3.body))[0]);
-		const resource2 = await Resource.load(itemsToExport[6].itemOrId);
+		const resource2 = await Resource.load(itemsToExport[6].itemOrId as string);
 
 		await exporter.processItem(Folder.modelType(), folder1);
 		await exporter.processItem(Folder.modelType(), folder2);
@@ -121,13 +118,7 @@ describe('interop/InteropService_Exporter_Md', function() {
 		const exporter = new InteropService_Exporter_Md();
 		await exporter.init(exportDir());
 
-		const itemsToExport: any[] = [];
-		const queueExportItem = (itemType: number, itemOrId: any) => {
-			itemsToExport.push({
-				type: itemType,
-				itemOrId: itemOrId,
-			});
-		};
+		const { items: itemsToExport, queue: queueExportItem } = createExportItems();
 
 		const folder1 = await Folder.save({ title: 'folder1' });
 		const note1 = await Note.save({ title: 'note1', parent_id: folder1.id });
@@ -144,17 +135,53 @@ describe('interop/InteropService_Exporter_Md', function() {
 		expect(exporter.context().notePaths[note1_2.id]).toBe('folder1/note1-1.md');
 	}));
 
+	it('should warn when a note title is truncated in the exported filename', async () => {
+		const longTitle = 'a'.repeat(51);
+		const longFolderTitle = 'b'.repeat(51);
+		const folder = await Folder.save({ title: longFolderTitle });
+		const duplicateFolder = await Folder.save({ title: longFolderTitle });
+		const note = await Note.save({ title: longTitle, parent_id: folder.id });
+		const duplicateNote = await Note.save({ title: longTitle, parent_id: folder.id });
+
+		const result = await InteropService.instance().export({
+			path: exportDir(),
+			format: ExportModuleOutputFormat.Markdown,
+		});
+
+		expect(result.warnings).toEqual([
+			`The notebook title "${longFolderTitle}" was truncated to "${'b'.repeat(50)}" in the exported folder name. Notebook ID: ${folder.id}`,
+			`The notebook title "${longFolderTitle}" was truncated to "${'b'.repeat(50)}-1" in the exported folder name. Notebook ID: ${duplicateFolder.id}`,
+			`The note title "${longTitle}" was truncated to "${'a'.repeat(50)}.md" in the exported file name. Note ID: ${note.id}`,
+			`The note title "${longTitle}" was truncated to "${'a'.repeat(50)}-1.md" in the exported file name. Note ID: ${duplicateNote.id}`,
+		]);
+		expect(await shim.fsDriver().exists(`${exportDir()}/${'b'.repeat(50)}/${'a'.repeat(50)}.md`)).toBe(true);
+		expect(await shim.fsDriver().exists(`${exportDir()}/${'b'.repeat(50)}/${'a'.repeat(50)}-1.md`)).toBe(true);
+		expect(await shim.fsDriver().exists(`${exportDir()}/${'b'.repeat(50)}-1`)).toBe(true);
+	});
+
+	it('should not report title truncation for encrypted notes or notebooks', async () => {
+		const encryptedFolder = await Folder.save({ title: 'b'.repeat(51), encryption_applied: 1 });
+		const folder = await Folder.save({ title: 'folder' });
+		const encryptedNote = await Note.save({ title: 'a'.repeat(51), parent_id: folder.id, encryption_applied: 1 });
+
+		const result = await InteropService.instance().export({
+			path: exportDir(),
+			format: ExportModuleOutputFormat.Markdown,
+		});
+
+		expect(result.warnings).toHaveLength(2);
+		const warnings = result.warnings.join('\n');
+		expect(warnings).toContain(encryptedFolder.id);
+		expect(warnings).toContain(encryptedNote.id);
+		expect(warnings).toContain('currently encrypted');
+		expect(warnings).not.toContain('truncated');
+	});
+
 	it('should not override existing files', (async () => {
 		const exporter = new InteropService_Exporter_Md();
 		await exporter.init(exportDir());
 
-		const itemsToExport: any[] = [];
-		const queueExportItem = (itemType: number, itemOrId: any) => {
-			itemsToExport.push({
-				type: itemType,
-				itemOrId: itemOrId,
-			});
-		};
+		const { items: itemsToExport, queue: queueExportItem } = createExportItems();
 
 		const folder1 = await Folder.save({ title: 'folder1' });
 		const note1 = await Note.save({ title: 'note1', parent_id: folder1.id });
@@ -175,13 +202,7 @@ describe('interop/InteropService_Exporter_Md', function() {
 		const exporter = new InteropService_Exporter_Md();
 		await exporter.init(exportDir());
 
-		const itemsToExport: any[] = [];
-		const queueExportItem = (itemType: number, itemOrId: any) => {
-			itemsToExport.push({
-				type: itemType,
-				itemOrId: itemOrId,
-			});
-		};
+		const { items: itemsToExport, queue: queueExportItem } = createExportItems();
 
 		const folder1 = await Folder.save({ title: 'folder1' });
 		let note1 = await Note.save({ title: 'note1', parent_id: folder1.id });
@@ -190,7 +211,7 @@ describe('interop/InteropService_Exporter_Md', function() {
 		queueExportItem(BaseModel.TYPE_FOLDER, folder1.id);
 		queueExportItem(BaseModel.TYPE_NOTE, note1);
 		queueExportItem(BaseModel.TYPE_RESOURCE, (await Note.linkedResourceIds(note1.body))[0]);
-		const resource1 = await Resource.load(itemsToExport[2].itemOrId);
+		const resource1 = await Resource.load(itemsToExport[2].itemOrId as string);
 
 		const folder2 = await Folder.save({ title: 'folder2', parent_id: folder1.id });
 		let note2 = await Note.save({ title: 'note2', parent_id: folder2.id });
@@ -199,7 +220,7 @@ describe('interop/InteropService_Exporter_Md', function() {
 		queueExportItem(BaseModel.TYPE_FOLDER, folder2.id);
 		queueExportItem(BaseModel.TYPE_NOTE, note2);
 		queueExportItem(BaseModel.TYPE_RESOURCE, (await Note.linkedResourceIds(note2.body))[0]);
-		const resource2 = await Resource.load(itemsToExport[5].itemOrId);
+		const resource2 = await Resource.load(itemsToExport[5].itemOrId as string);
 
 		await exporter.processResource(resource1, Resource.fullPath(resource1));
 		await exporter.processResource(resource2, Resource.fullPath(resource2));
@@ -212,13 +233,7 @@ describe('interop/InteropService_Exporter_Md', function() {
 		const exporter = new InteropService_Exporter_Md();
 		await exporter.init(exportDir());
 
-		const itemsToExport: any[] = [];
-		const queueExportItem = (itemType: number, itemOrId: any) => {
-			itemsToExport.push({
-				type: itemType,
-				itemOrId: itemOrId,
-			});
-		};
+		const { items: itemsToExport, queue: queueExportItem } = createExportItems();
 
 		const folder1 = await Folder.save({ title: 'folder1' });
 
@@ -243,13 +258,7 @@ describe('interop/InteropService_Exporter_Md', function() {
 		const exporter = new InteropService_Exporter_Md();
 		await exporter.init(exportDir());
 
-		const itemsToExport: any[] = [];
-		const queueExportItem = (itemType: number, itemOrId: any) => {
-			itemsToExport.push({
-				type: itemType,
-				itemOrId: itemOrId,
-			});
-		};
+		const { items: itemsToExport, queue: queueExportItem } = createExportItems();
 
 		const folder1 = await Folder.save({ title: 'folder1' });
 		const note1 = await Note.save({ title: 'note1', parent_id: folder1.id });
@@ -280,13 +289,7 @@ describe('interop/InteropService_Exporter_Md', function() {
 		const exporter = new InteropService_Exporter_Md();
 		await exporter.init(exportDir());
 
-		const itemsToExport: any[] = [];
-		const queueExportItem = (itemType: number, itemOrId: any) => {
-			itemsToExport.push({
-				type: itemType,
-				itemOrId: itemOrId,
-			});
-		};
+		const { items: itemsToExport, queue: queueExportItem } = createExportItems();
 
 		const folder1 = await Folder.save({ title: 'folder1' });
 		let note1 = await Note.save({ title: 'note1', parent_id: folder1.id });
@@ -325,7 +328,7 @@ describe('interop/InteropService_Exporter_Md', function() {
 		await exporter.processResource(resource2, Resource.fullPath(resource2));
 		await exporter.processResource(resource3, Resource.fullPath(resource3));
 		await exporter.processResource(resource4, Resource.fullPath(resource3));
-		const context: any = {
+		const context: { resourcePaths: Record<string, string> } = {
 			resourcePaths: {},
 		};
 		context.resourcePaths[resource1.id] = 'resource1.jpg';
@@ -353,13 +356,7 @@ describe('interop/InteropService_Exporter_Md', function() {
 		const exporter = new InteropService_Exporter_Md();
 		await exporter.init(exportDir());
 
-		const itemsToExport: any[] = [];
-		const queueExportItem = (itemType: number, itemOrId: any) => {
-			itemsToExport.push({
-				type: itemType,
-				itemOrId: itemOrId,
-			});
-		};
+		const { items: itemsToExport, queue: queueExportItem } = createExportItems();
 
 		const changeNoteBodyAndReload = async (note: NoteEntity, newBody: string) => {
 			note.body = newBody;
@@ -405,13 +402,7 @@ describe('interop/InteropService_Exporter_Md', function() {
 		const exporter = new InteropService_Exporter_Md();
 		await exporter.init(exportDir());
 
-		const itemsToExport: any[] = [];
-		const queueExportItem = (itemType: number, itemOrId: any) => {
-			itemsToExport.push({
-				type: itemType,
-				itemOrId: itemOrId,
-			});
-		};
+		const { items: itemsToExport, queue: queueExportItem } = createExportItems();
 
 		const folder1 = await Folder.save({ title: 'folder with space1' });
 		const note1 = await Note.save({ title: 'note1 name with space', parent_id: folder1.id });
@@ -440,11 +431,139 @@ describe('interop/InteropService_Exporter_Md', function() {
 
 		await service.export({
 			path: exportDir(),
-			format: 'md',
+			format: ExportModuleOutputFormat.Markdown,
 		});
 
 		const resourceFilename = (await fs.readdir(`${exportDir()}/_resources`))[0];
 		expect(fileExtension(resourceFilename)).toBe('jpg');
+	}));
+
+	it('should url encode resource links', (async () => {
+		const folder = await Folder.save({ title: 'testing' });
+		const note = await Note.save({ title: 'mynote', parent_id: folder.id });
+		await shim.attachFileToNote(note, `${supportDir}/photo.jpg`);
+
+		const resource: ResourceEntity = (await Resource.all())[0];
+		await Resource.save({ id: resource.id, title: 'name with spaces.jpg' });
+
+		const service = InteropService.instance();
+
+		await service.export({
+			path: exportDir(),
+			format: ExportModuleOutputFormat.Markdown,
+		});
+
+		const note_body = await shim.fsDriver().readFile(`${exportDir()}/testing/mynote.md`);
+		expect(note_body).toContain('[photo.jpg](../_resources/name%20with%20spaces.jpg)');
+	}));
+
+	it('should not add an empty-path warning when a resource cannot be exported', async () => {
+		const folder = await Folder.save({ title: 'folder' });
+		let note = await Note.save({ title: 'note', parent_id: folder.id });
+		note = await shim.attachFileToNote(note, `${supportDir}/photo.jpg`);
+		const resource = await Resource.load((await Note.linkedResourceIds(note.body))[0]);
+		const resourcePath = Resource.fullPath(resource);
+		await fs.remove(resourcePath);
+
+		const consoleErrorMock = jest.spyOn(console, 'error').mockImplementation(() => {});
+		let result;
+		try {
+			result = await InteropService.instance().export({
+				path: exportDir(),
+				format: ExportModuleOutputFormat.Markdown,
+			});
+		} finally {
+			consoleErrorMock.mockRestore();
+		}
+
+		expect(result.warnings).toHaveLength(1);
+		expect(result.warnings[0]).toContain(resource.id);
+		expect(result.warnings[0]).not.toContain('Path is empty');
+		const noteBody = await fs.readFile(`${exportDir()}/folder/note.md`, 'utf8');
+		expect(noteBody).toContain(resource.id);
+	});
+
+	it.each([
+		{ titles: ['folder:', 'folder?'], expectedPaths: ['folder_/note1.md', 'folder_-1/note2.md'], description: 'special characters' },
+		{ titles: ['CON', 'NUL'], expectedPaths: ['___/note1.md', '___-1/note2.md'], description: 'Windows-banned names' },
+	])('should handle folders that collide after sanitization ($description)', async ({ titles, expectedPaths }) => {
+		const exporter = new InteropService_Exporter_Md();
+		await exporter.init(exportDir());
+
+		const { items, queue } = createExportItems();
+
+		const folder1 = await Folder.save({ title: titles[0] });
+		const folder2 = await Folder.save({ title: titles[1] });
+		const note1 = await Note.save({ title: 'note1', parent_id: folder1.id });
+		const note2 = await Note.save({ title: 'note2', parent_id: folder2.id });
+		queue(BaseModel.TYPE_FOLDER, folder1.id);
+		queue(BaseModel.TYPE_FOLDER, folder2.id);
+		queue(BaseModel.TYPE_NOTE, note1);
+		queue(BaseModel.TYPE_NOTE, note2);
+
+		await exporter.prepareForProcessingItemType(BaseModel.TYPE_FOLDER, items);
+		await exporter.prepareForProcessingItemType(BaseModel.TYPE_NOTE, items);
+
+		await exporter.processItem(Folder.modelType(), folder1);
+		await exporter.processItem(Folder.modelType(), folder2);
+		await exporter.processItem(Note.modelType(), note1);
+		await exporter.processItem(Note.modelType(), note2);
+
+		expect(Object.keys(exporter.context().notePaths).length).toBe(2);
+		expect(exporter.context().notePaths[note1.id]).toBe(expectedPaths[0]);
+		expect(exporter.context().notePaths[note2.id]).toBe(expectedPaths[1]);
+
+		expect(await shim.fsDriver().exists(`${exportDir()}/${expectedPaths[0]}`)).toBe(true);
+		expect(await shim.fsDriver().exists(`${exportDir()}/${expectedPaths[1]}`)).toBe(true);
+	});
+
+	it('should handle folders that collide after sanitization when the export path contains a dot', async () => {
+		const exporter = new InteropService_Exporter_Md();
+		await exporter.init(`${exportDir()}/parent.with.dot/export`);
+
+		const { items, queue } = createExportItems();
+
+		const folder1 = await Folder.save({ title: 'folder:' });
+		const folder2 = await Folder.save({ title: 'folder?' });
+		const note1 = await Note.save({ title: 'note1', parent_id: folder1.id });
+		const note2 = await Note.save({ title: 'note2', parent_id: folder2.id });
+		queue(BaseModel.TYPE_FOLDER, folder1.id);
+		queue(BaseModel.TYPE_FOLDER, folder2.id);
+		queue(BaseModel.TYPE_NOTE, note1);
+		queue(BaseModel.TYPE_NOTE, note2);
+
+		await exporter.prepareForProcessingItemType(BaseModel.TYPE_FOLDER, items);
+		await exporter.prepareForProcessingItemType(BaseModel.TYPE_NOTE, items);
+
+		await exporter.processItem(Folder.modelType(), folder1);
+		await exporter.processItem(Folder.modelType(), folder2);
+		await exporter.processItem(Note.modelType(), note1);
+		await exporter.processItem(Note.modelType(), note2);
+
+		expect(exporter.context().notePaths[note1.id]).toBe('folder_/note1.md');
+		expect(exporter.context().notePaths[note2.id]).toBe('folder_-1/note2.md');
+
+		expect(await shim.fsDriver().exists(`${exportDir()}/parent.with.dot/export/folder_/note1.md`)).toBe(true);
+		expect(await shim.fsDriver().exists(`${exportDir()}/parent.with.dot/export/folder_-1/note2.md`)).toBe(true);
+	});
+
+	it('should handle filenames that contain slashes', (async () => {
+		const folder = await Folder.save({ title: 'testing' });
+		const note = await Note.save({ title: 'mynote', parent_id: folder.id });
+		await shim.attachFileToNote(note, `${supportDir}/photo.jpg`);
+
+		const resource: ResourceEntity = (await Resource.all())[0];
+		await Resource.save({ id: resource.id, filename: 'a/b/c/test.jpg', title: 'name with spaces.jpg' });
+
+		const service = InteropService.instance();
+
+		await service.export({
+			path: exportDir(),
+			format: ExportModuleOutputFormat.Markdown,
+		});
+
+		const files = await readdir(`${exportDir()}/_resources`);
+		expect(files).toEqual(['a_b_c_test.jpg']);
 	}));
 
 });
